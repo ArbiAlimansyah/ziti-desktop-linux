@@ -434,6 +434,9 @@ html.disable-animations *::after {
 .id-add__name {
   width: 12rem;
 }
+.id-add__url {
+  width: 20rem;
+}
 /* The add form sits in the page head between the summary and the Tunnel toggle. */
 .page-head__add {
   margin-inline-start: auto;

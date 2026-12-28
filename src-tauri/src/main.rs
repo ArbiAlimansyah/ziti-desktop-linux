@@ -311,6 +311,22 @@ async fn add_identity(name: String, jwt: String) -> Result<(), String> {
     .await
 }
 
+/// Add an identity by controller URL for sign-in with an identity provider.
+#[tauri::command]
+async fn add_identity_url(name: String, url: String, provider: String) -> Result<(), String> {
+    identities::check_file_name(&name)?;
+    let url = identities::checked_controller_url(&url)?;
+    let provider = identities::checked_provider(&provider)?;
+    run_identity_command(move |_| {
+        Ok(Request::AddIdentityByUrl {
+            file_name: name,
+            url,
+            provider,
+        })
+    })
+    .await
+}
+
 /// Return the tunnel events of this app session, newest first.
 #[tauri::command]
 fn activity_events() -> Vec<activity::EventEntry> {
@@ -443,6 +459,7 @@ fn main() {
             set_identity_enabled,
             remove_identity,
             add_identity,
+            add_identity_url,
             activity_events,
             tunnel_journal,
             pause_control::pause_state,

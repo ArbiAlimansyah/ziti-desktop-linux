@@ -49,6 +49,13 @@ pub enum Request {
         file_name: String,
         jwt: String,
     },
+    /// Add an identity by controller URL. It has no certificate and signs in
+    /// with an external identity provider.
+    AddIdentityByUrl {
+        file_name: String,
+        url: String,
+        provider: Option<String>,
+    },
     /// Start a TOTP enrollment; the reply holds the provisioning URL.
     EnableMfa {
         identifier: String,
@@ -104,6 +111,21 @@ impl Request {
                 "Command": "AddIdentity",
                 "Data": {"IdentityFilename": file_name, "JwtContent": jwt},
             }),
+            Request::AddIdentityByUrl {
+                file_name,
+                url,
+                provider,
+            } => {
+                let mut data = json!({
+                    "IdentityFilename": file_name,
+                    "ControllerURL": url,
+                    "EnrollMode": "none",
+                });
+                if let Some(provider) = provider {
+                    data["Provider"] = json!(provider);
+                }
+                json!({"Command": "AddIdentity", "Data": data})
+            }
             Request::EnableMfa { identifier } => json!({
                 "Command": "EnableMFA",
                 "Data": {"Identifier": identifier},
@@ -545,6 +567,24 @@ mod tests {
             }
             .to_json(),
             json!({"Command": "AddIdentity", "Data": {"IdentityFilename": "laptop", "JwtContent": "a.b.c"}})
+        );
+    }
+
+    #[test]
+    fn add_by_url_uses_the_add_identity_command() {
+        let req = Request::AddIdentityByUrl {
+            file_name: "laptop".into(),
+            url: "https://ziti.example.com/".into(),
+            provider: Some("idp".into()),
+        };
+        assert_eq!(
+            req.to_json(),
+            json!({"Command": "AddIdentity", "Data": {
+                "IdentityFilename": "laptop",
+                "ControllerURL": "https://ziti.example.com/",
+                "EnrollMode": "none",
+                "Provider": "idp",
+            }})
         );
     }
 
