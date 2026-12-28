@@ -4,6 +4,7 @@
 //! passthrough. Each request opens one connection, writes one JSON object and
 //! reads one newline-terminated JSON reply.
 
+use crate::daemon::lists_identities_safely;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -249,7 +250,13 @@ impl Client {
 
     /// Authentication state per identity. Daemons before the `AuthState` field
     /// (upstream after v1.22.1) return entries without it.
+    ///
+    /// Older daemons crash on this command while an identity has not signed in,
+    /// so they are not asked at all and the result is empty.
     pub fn list_identities(&self) -> Result<Vec<IdentityInfo>, IpcError> {
+        if !lists_identities_safely(&self.status()?.service_version.version) {
+            return Ok(Vec::new());
+        }
         let data = self.send(&Request::ListIdentities)?;
         serde_json::from_value::<IdentityList>(data)
             .map(|l| l.identities)
@@ -490,6 +497,17 @@ mod tests {
             request
         });
         (dir, handle)
+    }
+
+    #[test]
+    fn list_identities_is_not_sent_to_a_daemon_that_would_crash() {
+        // The fake daemon serves one request: a second one would fail the call.
+        let (dir, daemon) = fake_daemon(
+            r#"{"Success":true,"Code":0,"Data":{"Identities":[],"ServiceVersion":{"Version":"v1.22.1"}}}"#,
+        );
+        assert!(client(&dir).list_identities().unwrap().is_empty());
+        let sent: Value = serde_json::from_str(&daemon.join().unwrap()).unwrap();
+        assert_eq!(sent["Command"], "Status");
     }
 
     #[test]

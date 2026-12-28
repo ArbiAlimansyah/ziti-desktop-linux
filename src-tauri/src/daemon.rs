@@ -5,6 +5,14 @@ use serde::Serialize;
 /// Oldest daemon release the app is tested against (IPC fields, `ExternalAuth`).
 pub const MIN_DAEMON_VERSION: (u32, u32, u32) = (1, 22, 1);
 
+/// First release that can list an identity which has not signed in yet. Older
+/// daemons dereference its missing name and crash (openziti/ziti-tunnel-sdk-c#1486).
+const SAFE_LIST_VERSION: (u32, u32, u32) = (1, 23, 3);
+
+pub fn lists_identities_safely(version: &str) -> bool {
+    parse(version).is_some_and(|v| v >= SAFE_LIST_VERSION)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonInfo {
@@ -51,6 +59,14 @@ mod tests {
     fn rejects_older_versions() {
         assert!(!daemon_info("v1.22.0").supported);
         assert!(!daemon_info("0.22.30").supported);
+    }
+
+    #[test]
+    fn identities_are_listed_only_from_the_fixed_release() {
+        assert!(lists_identities_safely("v1.23.3"));
+        assert!(!lists_identities_safely("v1.22.1"));
+        assert!(!lists_identities_safely("v1.23.2"));
+        assert!(!lists_identities_safely(""));
     }
 
     #[test]
