@@ -49,12 +49,14 @@ pub enum Request {
         file_name: String,
         jwt: String,
     },
-    /// Add an identity by controller URL. It has no certificate and signs in
-    /// with an external identity provider.
+    /// Add an identity by controller URL. With `enroll` the daemon registers a
+    /// new identity after the sign-in at the identity provider and replies with
+    /// the login URL. Without it, the identity must exist at the controller.
     AddIdentityByUrl {
         file_name: String,
         url: String,
         provider: Option<String>,
+        enroll: bool,
     },
     /// Start a TOTP enrollment; the reply holds the provisioning URL.
     EnableMfa {
@@ -115,13 +117,15 @@ impl Request {
                 file_name,
                 url,
                 provider,
+                enroll,
             } => {
                 let mut data = json!({
                     "IdentityFilename": file_name,
                     "ControllerURL": url,
-                    "EnrollMode": "none",
+                    "EnrollMode": if *enroll { "token" } else { "none" },
                 });
-                if let Some(provider) = provider {
+                // The daemon reads the provider only while it enrolls.
+                if let (true, Some(provider)) = (*enroll, provider) {
                     data["Provider"] = json!(provider);
                 }
                 json!({"Command": "AddIdentity", "Data": data})
@@ -266,6 +270,29 @@ impl Client {
             .map(expiry::parse)
             .filter(|e| e.access.is_some() || e.refresh.is_some());
         Ok(parsed)
+    }
+
+    /// Register a new identity by controller URL. The reply holds the file the
+    /// daemon writes after the sign-in, and the login URL.
+    pub fn enroll_by_url(
+        &self,
+        file_name: &str,
+        url: &str,
+        provider: Option<&str>,
+    ) -> Result<(String, String), IpcError> {
+        let data = self.send(&Request::AddIdentityByUrl {
+            file_name: file_name.into(),
+            url: url.into(),
+            provider: provider.map(str::to_owned),
+            enroll: true,
+        })?;
+        let field = |key: &str| {
+            data.get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| IpcError::Protocol("reply holds no login url".into()))
+        };
+        Ok((field("identifier")?, field("url")?))
     }
 
     /// Start an external login and return the login URL of the identity provider.
@@ -571,21 +598,41 @@ mod tests {
     }
 
     #[test]
-    fn add_by_url_uses_the_add_identity_command() {
-        let req = Request::AddIdentityByUrl {
-            file_name: "laptop".into(),
-            url: "https://ziti.example.com/".into(),
-            provider: Some("idp".into()),
+    fn add_by_url_sends_the_provider_only_for_a_new_identity() {
+        let request = |enroll| {
+            Request::AddIdentityByUrl {
+                file_name: "laptop".into(),
+                url: "https://ziti.example.com/".into(),
+                provider: Some("idp".into()),
+                enroll,
+            }
+            .to_json()
         };
         assert_eq!(
-            req.to_json(),
+            request(false),
             json!({"Command": "AddIdentity", "Data": {
                 "IdentityFilename": "laptop",
                 "ControllerURL": "https://ziti.example.com/",
                 "EnrollMode": "none",
-                "Provider": "idp",
             }})
         );
+        assert_eq!(request(true)["Data"]["EnrollMode"], "token");
+        assert_eq!(request(true)["Data"]["Provider"], "idp");
+    }
+
+    #[test]
+    fn enroll_by_url_returns_identifier_and_login_url() {
+        let (dir, daemon) = fake_daemon(
+            r#"{"Success":true,"Code":0,"Data":{"identifier":"/ids/laptop.json","url":"https://idp.example/a"}}"#,
+        );
+        let reply = client(&dir)
+            .enroll_by_url("laptop", "https://ziti.example.com/", None)
+            .unwrap();
+        assert_eq!(
+            reply,
+            ("/ids/laptop.json".into(), "https://idp.example/a".into())
+        );
+        daemon.join().unwrap();
     }
 
     #[test]

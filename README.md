@@ -4,7 +4,7 @@ Desktop app for the [OpenZiti](https://openziti.io) tunnel daemon `ziti-edge-tun
 
 The app does not carry traffic. It connects to the command socket of a running `ziti-edge-tunnel` service and shows its state. It can:
 
-- add and remove identities,
+- add and remove identities, from a token file or by controller URL with an identity provider,
 - list the services of each identity and check their health,
 - sign in identities that use an external identity provider,
 - pause the tunnel,
@@ -29,6 +29,12 @@ sudo dnf install ./ziti-desktop-*.x86_64.rpm     # Fedora, RHEL
 ```
 
 The `.AppImage` runs without installation. It declares no dependencies.
+
+To prefill the "Add by URL" form, put `enrollment.json` into the app config directory (`~/.config/tech.chronolite.zitidesktop/` on Linux):
+
+```json
+{ "controllerUrl": "https://controller.example.com", "provider": "idp" }
+```
 
 The app shows the daemon version under Settings. It warns on the start page when the daemon is older than 1.22.1.
 
