@@ -10,6 +10,7 @@ const jwt = ref('')
 const tokenFile = ref('')
 const addError = ref<string | null>(null)
 const adding = ref(false)
+const urlOpen = ref(false)
 const controller = computed(() => jwt.value ? controllerOfToken(jwt.value) : null)
 
 async function pickToken(event: Event) {
@@ -56,6 +57,10 @@ async function add() {
       </svg>
       <span class="id-add__file-text">{{ tokenFile || 'Add identity' }}</span>
     </label>
+    <UiButton size="sm" variant="soft" type="button" @click="urlOpen = true">
+      Add by URL
+    </UiButton>
+    <AddIdentityUrl v-model:open="urlOpen" @added="emit('added')" />
     <template v-if="tokenFile">
       <UiInput v-model="newName" size="sm" placeholder="Name" aria-label="Name of the new identity" class="id-add__name" />
       <UiButton size="sm" type="submit" :disabled="!jwt || !newName || adding">

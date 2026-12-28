@@ -3,6 +3,7 @@
 mod activity;
 mod atomic_file;
 mod daemon;
+mod defaults;
 mod event_loop;
 mod identities;
 mod ipc;
@@ -311,6 +312,111 @@ async fn add_identity(name: String, jwt: String) -> Result<(), String> {
     .await
 }
 
+/// Add an identity by controller URL and open the sign-in page of its identity
+/// provider. `enroll` registers a new identity at the controller.
+#[tauri::command]
+async fn add_identity_url(
+    app: AppHandle,
+    name: String,
+    url: String,
+    provider: String,
+    enroll: bool,
+) -> Result<(), String> {
+    identities::check_file_name(&name)?;
+    let url = identities::checked_controller_url(&url)?;
+    let provider = identities::checked_provider(&provider)?;
+    let raw = blocking(move || {
+        let client = Client::new(DEFAULT_COMMAND_SOCKET);
+        if enroll {
+            enroll_new_identity(&client, &name, &url, provider.as_deref())
+        } else {
+            add_known_identity(&client, name, url, provider.as_deref())
+        }
+    })
+    .await?;
+    open_url(
+        &app,
+        &login::with_fresh_login(login::checked_login_url(&raw)?),
+    )
+}
+
+/// Claim the single browser login for `key`.
+fn claim_login(client: &Client, key: &str) -> Result<(), String> {
+    let infos = client.list_identities().unwrap_or_default();
+    login_gate::LOGIN_GATE.start(key, Instant::now(), |other| {
+        !is_authenticated(&infos, other)
+    })
+}
+
+fn enroll_new_identity(
+    client: &Client,
+    name: &str,
+    url: &str,
+    provider: Option<&str>,
+) -> Result<String, String> {
+    // The daemon names the identity file only in its reply.
+    let pending = format!("new:{name}");
+    claim_login(client, &pending)?;
+    let reply = client.enroll_by_url(name, url, provider);
+    login_gate::LOGIN_GATE.release(&pending);
+    let (identifier, login_url) = reply.map_err(|e| e.to_string())?;
+    claim_login(client, &identifier)?;
+    Ok(login_url)
+}
+
+fn add_known_identity(
+    client: &Client,
+    name: String,
+    url: String,
+    provider: Option<&str>,
+) -> Result<String, String> {
+    let file = format!("{name}.json");
+    client
+        .send(&Request::AddIdentityByUrl {
+            file_name: name,
+            url,
+            provider: None,
+            enroll: false,
+        })
+        .map_err(|e| e.to_string())?;
+    sign_in_added(client, &file, provider).map_err(|e| {
+        format!("The identity was added, but the sign-in did not start: {e}. Use its login button.")
+    })
+}
+
+/// Wait until the daemon asks the added identity to sign in, then start it.
+fn sign_in_added(client: &Client, file: &str, provider: Option<&str>) -> Result<String, String> {
+    let identifier = login::retry_until(
+        Instant::now() + RESTART_WAIT,
+        Duration::from_millis(500),
+        || {
+            Ok(fresh_status(client)?
+                .identities
+                .into_iter()
+                .find(|i| {
+                    std::path::Path::new(&i.identifier).file_name() == Some(file.as_ref())
+                        && i.active
+                        && i.needs_ext_auth
+                })
+                .map(|i| i.identifier))
+        },
+    )?;
+    claim_login(client, &identifier)?;
+    client.external_auth(&identifier, provider).map_err(|e| {
+        login_gate::LOGIN_GATE.release(&identifier);
+        e.to_string()
+    })
+}
+
+/// Return the prefill of the "Add by URL" form.
+#[tauri::command]
+fn enrollment_defaults(app: AppHandle) -> Result<defaults::EnrollmentDefaults, String> {
+    app.path()
+        .app_config_dir()
+        .map(|dir| defaults::load(&dir))
+        .map_err(|e| e.to_string())
+}
+
 /// Return the tunnel events of this app session, newest first.
 #[tauri::command]
 fn activity_events() -> Vec<activity::EventEntry> {
@@ -443,6 +549,8 @@ fn main() {
             set_identity_enabled,
             remove_identity,
             add_identity,
+            add_identity_url,
+            enrollment_defaults,
             activity_events,
             tunnel_journal,
             pause_control::pause_state,

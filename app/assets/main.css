@@ -434,6 +434,15 @@ html.disable-animations *::after {
 .id-add__name {
   width: 12rem;
 }
+.url-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-inline);
+}
+.url-form .form-error,
+.url-form .muted {
+  margin: 0;
+}
 /* The add form sits in the page head between the summary and the Tunnel toggle. */
 .page-head__add {
   margin-inline-start: auto;

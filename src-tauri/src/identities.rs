@@ -4,10 +4,12 @@
 //! identity needs a plain file name and a token in compact JWT form.
 
 use crate::ipc::model::TunnelStatus;
+use url::Url;
 
 /// Upper bound of an enrollment token; real tokens stay below 4 KiB.
 const MAX_JWT_BYTES: usize = 16 * 1024;
 const MAX_FILE_NAME: usize = 64;
+const MAX_PROVIDER: usize = 128;
 
 /// Accept only an identifier that the daemon status lists.
 pub fn check_known(status: &TunnelStatus, identifier: &str) -> Result<(), String> {
@@ -52,6 +54,29 @@ pub fn checked_jwt(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Accept only an `https` controller address with a host and without user info.
+pub fn checked_controller_url(raw: &str) -> Result<String, String> {
+    let url = Url::parse(raw.trim()).map_err(|_| "enter a full https:// address".to_owned())?;
+    let ok = url.scheme() == "https"
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none();
+    if ok {
+        Ok(url.into())
+    } else {
+        Err("enter a full https:// address".into())
+    }
+}
+
+/// Trim the provider name; blank leaves the choice to the daemon.
+pub fn checked_provider(raw: &str) -> Result<Option<String>, String> {
+    let name = raw.trim();
+    if name.len() > MAX_PROVIDER || name.chars().any(char::is_control) {
+        return Err("invalid provider name".into());
+    }
+    Ok((!name.is_empty()).then(|| name.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +98,24 @@ mod tests {
         for bad in ["", "../x", "a/b", ".hidden", "a b", &"x".repeat(65)] {
             assert!(check_file_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn controller_url_needs_https_without_user_info() {
+        assert_eq!(
+            checked_controller_url(" https://ziti.example.com ").unwrap(),
+            "https://ziti.example.com/"
+        );
+        for bad in ["", "ziti.example.com", "http://a.b", "https://u:p@a.b"] {
+            assert!(checked_controller_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn blank_provider_is_left_out() {
+        assert_eq!(checked_provider("  ").unwrap(), None);
+        assert_eq!(checked_provider(" idp ").unwrap(), Some("idp".into()));
+        assert!(checked_provider("a\nb").is_err());
     }
 
     #[test]
