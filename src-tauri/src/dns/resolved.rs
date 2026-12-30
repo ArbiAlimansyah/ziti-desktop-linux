@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::path::Path;
 use std::time::Duration;
 
 use zbus::blocking::{connection::Builder, Connection};
@@ -87,19 +88,23 @@ impl Resolved {
             .call_method(Some(SERVICE), PATH, Some(MANAGER), method, body)
     }
 
-    /// Return the interface index that has `server` as DNS server.
+    /// Return the tunnel interface that has `server` as DNS server.
     pub fn link_of(&self, server: IpAddr) -> zbus::Result<Option<i32>> {
         let servers: Vec<RawAddress> = self.property("DNS")?;
-        Ok(servers.into_iter().find_map(|(link, family, bytes)| {
-            (link > 0 && address(family, &bytes) == Some(server)).then_some(link)
-        }))
+        Ok(tunnel_link(&servers, server, is_tun))
     }
 
     /// Return the DNS servers of the system except those of the interface
     /// `tunnel`, with the names each of them is asked for. Left out are the
-    /// stub listeners of systemd-resolved, which would ask the tunnel again,
-    /// and the port `own` of the forwarder.
-    pub fn other_routes(&self, tunnel: i32, own: u16) -> zbus::Result<Vec<Route>> {
+    /// stub listeners of systemd-resolved and `tunnel_server` on any other
+    /// interface, which would both ask the tunnel again, and the port `own` of
+    /// the forwarder.
+    pub fn other_routes(
+        &self,
+        tunnel: i32,
+        tunnel_server: IpAddr,
+        own: u16,
+    ) -> zbus::Result<Vec<Route>> {
         let servers: Vec<(i32, i32, Vec<u8>, u16, String)> = self.property("DNSEx")?;
         let mut routes: BTreeMap<i32, Route> = BTreeMap::new();
         for (link, family, bytes, port, _) in servers {
@@ -110,7 +115,7 @@ impl Resolved {
             let is_stub = ip == Ipv4Addr::new(127, 0, 0, 53) || ip == Ipv4Addr::new(127, 0, 0, 54);
             let is_own = ip.is_loopback() && address.port() == own;
             let route = routes.entry(link).or_default();
-            if !is_stub && !is_own {
+            if !is_stub && !is_own && ip != tunnel_server {
                 route.servers.push(address);
             }
         }
@@ -154,9 +159,10 @@ impl Resolved {
         )
     }
 
-    /// Ask the servers of `link` for names that no interface claims as well.
-    pub fn set_default_route(&self, link: i32) -> zbus::Result<()> {
-        self.manager("SetLinkDefaultRoute", &(link, true)).map(drop)
+    /// Set whether the servers of `link` are also asked for names that no
+    /// interface claims.
+    pub fn set_default_route(&self, link: i32, on: bool) -> zbus::Result<()> {
+        self.manager("SetLinkDefaultRoute", &(link, on)).map(drop)
     }
 
     /// Return the domains of all interfaces.
@@ -222,6 +228,31 @@ impl Resolved {
     }
 }
 
+/// Pick the interface of the tunnel among the ones with the DNS server
+/// `server`. The address of the server is the same on most computers, so a
+/// Wi-Fi network can hand it out as well. The names of the services must never
+/// go to such an interface, and systemd-resolved lists them in no fixed order.
+fn tunnel_link(
+    servers: &[RawAddress],
+    server: IpAddr,
+    is_tun: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    servers
+        .iter()
+        .filter(|(link, family, bytes)| *link > 0 && address(*family, bytes) == Some(server))
+        .map(|(link, ..)| *link)
+        .filter(|link| is_tun(*link))
+        .min()
+}
+
+/// Return true for an interface that a program made, such as a tunnel.
+fn is_tun(link: i32) -> bool {
+    Path::new("/sys/class/net")
+        .join(link_name(link))
+        .join("tun_flags")
+        .exists()
+}
+
 /// Socket address of a DNS server. A link-local one is reached only through its
 /// interface.
 fn server(ip: IpAddr, port: u16, link: i32) -> SocketAddr {
@@ -280,6 +311,17 @@ mod tests {
         assert_eq!(address(AF_INET, &[1, 2, 3]), None);
         assert_eq!(address(AF_INET6, &[0; 4]), None);
         assert_eq!(address(1, &[1, 2, 3, 4]), None);
+    }
+
+    #[test]
+    fn only_a_tunnel_interface_counts_as_the_tunnel() {
+        let server = |link: i32, last: u8| (link, AF_INET, vec![100, 64, 0, last]);
+        let address = "100.64.0.2".parse().unwrap();
+        // A Wi-Fi network hands out the DNS address of the tunnel.
+        let servers = [server(3, 2), server(5, 9), server(4, 2)];
+        assert_eq!(tunnel_link(&servers, address, |link| link > 3), Some(4));
+        assert_eq!(tunnel_link(&servers, address, |_| false), None);
+        assert!(!is_tun(1));
     }
 
     #[test]

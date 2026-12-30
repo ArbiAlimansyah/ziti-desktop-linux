@@ -24,8 +24,9 @@ account sufficient pam_permit.so
 session required pam_systemd.so class=user type=wayland
 PAM
 # A container has no virtual terminals, so the session names only its seat.
+# One of its programs outlives the logout, like one started with nohup.
 systemd-run --quiet --unit=zd-session --property=PAMName=zd-test --property=User="$user" \
-    --setenv=XDG_SEAT=seat0 sleep 600
+    --setenv=XDG_SEAT=seat0 bash -c 'sleep 700 & exec sleep 600'
 sleep 6
 loginctl list-sessions --no-legend | sed 's/^/    /'
 if ! loginctl list-sessions --no-legend | grep -q seat0; then
@@ -50,7 +51,32 @@ while not data.endswith(b"\n"):
 assert json.loads(data)["Success"]
 PY
 result "$code" "the user can talk to the tunnel without the group ziti"
+
+conf=/etc/ziti-desktop/helper.json
+mkdir -p "${conf%/*}"
+echo '{"socketAccess": false}' >"$conf"
+sleep 5
+text="the administrator can switch the access off"
+if listed; then result 1 "$text"; else result 0 "$text"; fi
+code=0
+resolvectl domain | grep -F '~app.corp.test' >/dev/null || code=$?
+result "$code" "names are routed all the same"
+echo '{"socketAccess": fals' >"$conf"
+sleep 5
+text="a broken file leaves the access on"
+if listed; then result 0 "$text"; else result 1 "$text"; fi
+code=0
+journalctl -u ziti-desktop-helper --no-pager -o cat | grep -F "$conf is not used" >/dev/null || code=$?
+result "$code" "and the log tells it"
+rm "$conf"
+
+session=$(loginctl list-sessions --no-legend | awk '/seat0/ {print $1; exit}')
 systemctl stop zd-session
 sleep 5
+state=$(loginctl show-session "$session" --property=State --value 2>&1 || true)
+code=0
+[ "$state" = closing ] || code=1
+result "$code" "a program outlives the session (state: $state)"
 if listed; then result 1 "the access ends with the session"; else result 0 "the access ends with the session"; fi
+pkill -u "$user" -x sleep || true
 exit "$fail"

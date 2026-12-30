@@ -2,12 +2,19 @@
 set -e
 
 HELPER=ziti-desktop-helper.service
+AUTOSTART=/etc/xdg/autostart/ziti-desktop.desktop
+AUTOSTART_NOTED=/var/lib/ziti-desktop/autostart.desktop
 
 if [ -d /run/systemd/system ]; then
     systemctl --system daemon-reload >/dev/null || true
 fi
+# A file that the administrator changed stays until a purge. Without the
+# program it starts nothing.
+if [ "$1" = purge ] || { [ "$1" = remove ] && cmp -s "$AUTOSTART_NOTED" "$AUTOSTART"; }; then
+    rm -f "$AUTOSTART"
+fi
 if [ "$1" = remove ] || [ "$1" = purge ]; then
-    rm -f /var/lib/ziti-desktop/tunnel-set-up
+    rm -f /var/lib/ziti-desktop/tunnel-set-up "$AUTOSTART_NOTED"
     rmdir /var/lib/ziti-desktop 2>/dev/null || true
 fi
 if [ "$1" = remove ] && [ -x /usr/bin/deb-systemd-helper ]; then

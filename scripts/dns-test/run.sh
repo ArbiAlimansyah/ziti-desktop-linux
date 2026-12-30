@@ -13,28 +13,64 @@ ubuntu=${2:-24.04}
 here=$(cd "$(dirname "$0")" && pwd)
 tool=${PODMAN:-$(command -v podman || command -v docker)}
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/ziti-desktop-dns-test
-image=localhost/zd-dns-test:$ubuntu
+# The tag changes with the file, so an old image is never used for a new test.
+image=localhost/zd-dns-test:$ubuntu-$(sha256sum "$here/Containerfile" | cut -c1-12)
 name=zd-dns-test-$ubuntu-$$
 
-mkdir -p "$cache"
-tgz=$cache/ziti-$ZITI_VERSION.tar.gz
-if ! echo "$ZITI_SHA256  $tgz" | sha256sum -c --status 2>/dev/null; then
-    curl -fsSL -o "$tgz" "https://github.com/openziti/ziti/releases/download/v$ZITI_VERSION/ziti-linux-amd64-$ZITI_VERSION.tar.gz"
-    echo "$ZITI_SHA256  $tgz" | sha256sum -c --quiet
-fi
-tar -xzf "$tgz" -C "$cache" ziti
+# retry <command...>: downloads fail now and then on a shared runner
+retry() {
+    local attempt
+    for attempt in 1 2 3; do
+        "$@" && return
+        echo "attempt $attempt failed: $1 $2"
+        sleep $((attempt * 10))
+    done
+    return 1
+}
 
-$tool image inspect "$image" >/dev/null 2>&1 ||
-    $tool build --build-arg "UBUNTU=$ubuntu" -t "$image" "$here"
+# Shows the reason of a failure on the page of the run, which needs no login.
+annotate() {
+    local text
+    text=$({
+        grep '^  FAIL' "$1" || true
+        tail -n 20 "$1"
+    } | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+    echo "::error title=dns-test on Ubuntu $ubuntu::$text"
+}
 
-cleanup() { $tool rm -f "$name" >/dev/null 2>&1 || true; }
-trap cleanup EXIT
+main() {
+    mkdir -p "$cache"
+    tgz=$cache/ziti-$ZITI_VERSION.tar.gz
+    if ! echo "$ZITI_SHA256  $tgz" | sha256sum -c --status 2>/dev/null; then
+        curl -fsSL --retry 5 --retry-all-errors -o "$tgz" "https://github.com/openziti/ziti/releases/download/v$ZITI_VERSION/ziti-linux-amd64-$ZITI_VERSION.tar.gz"
+        echo "$ZITI_SHA256  $tgz" | sha256sum -c --quiet
+    fi
+    tar -xzf "$tgz" -C "$cache" ziti
 
-run=(run -d --name "$name" --hostname zd-test --privileged --device /dev/net/tun
-    -v "$here:/test:ro" -v "$cache/ziti:/usr/local/bin/ziti:ro" -v "$deb:/root/package.deb:ro")
-case $($tool --version) in
-*podman*) run+=(--systemd=always) ;;
-*) run+=(--cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock) ;;
-esac
-$tool "${run[@]}" "$image" >/dev/null
-$tool exec "$name" bash /test/inside.sh /root/package.deb
+    $tool image inspect "$image" >/dev/null 2>&1 ||
+        retry $tool build --build-arg "UBUNTU=$ubuntu" -t "$image" "$here"
+
+    cleanup() { $tool rm -f "$name" >/dev/null 2>&1 || true; }
+    trap cleanup EXIT
+
+    run=(run -d --name "$name" --hostname zd-test --privileged --device /dev/net/tun
+        -v "$here:/test:ro" -v "$cache/ziti:/usr/local/bin/ziti:ro" -v "$deb:/root/package.deb:ro")
+    case $($tool --version) in
+    *podman*) run+=(--systemd=always) ;;
+    *) run+=(--cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock) ;;
+    esac
+    $tool "${run[@]}" "$image" >/dev/null
+    $tool exec "$name" bash /test/inside.sh /root/package.deb
+}
+
+log=$(mktemp)
+# `main || ...` would switch `set -e` off inside of it.
+set +e
+(
+    set -e
+    main
+) 2>&1 | tee "$log"
+code=${PIPESTATUS[0]}
+if [ "$code" != 0 ] && [ -n "${GITHUB_ACTIONS:-}" ]; then annotate "$log"; fi
+rm -f "$log"
+exit "$code"

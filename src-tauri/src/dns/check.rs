@@ -15,6 +15,10 @@ const MAX_LOOKUPS: usize = 3;
 /// Most names listed in one result.
 const MAX_LISTED: usize = 5;
 
+/// Longest error text in characters.
+#[cfg(target_os = "linux")]
+const MAX_ERROR: usize = 200;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsState {
@@ -29,6 +33,8 @@ pub enum DnsState {
     Contested,
     /// Names of the tunnel are also sent to other DNS servers.
     NotRouted,
+    /// The check itself did not work, see `error`.
+    Failed,
 }
 
 /// An answer that did not come from the tunnel.
@@ -54,6 +60,8 @@ pub struct DnsCheck {
     pub checked: Vec<String>,
     /// State of the system service that sets the domains; `None` when unknown.
     pub helper_running: Option<bool>,
+    /// Why the check failed; only with [`DnsState::Failed`].
+    pub error: Option<String>,
 }
 
 impl DnsCheck {
@@ -67,6 +75,7 @@ impl DnsCheck {
             not_routed_count: 0,
             checked: Vec::new(),
             helper_running: None,
+            error: None,
         }
     }
 }
@@ -92,7 +101,7 @@ fn sample(names: &[String]) -> Vec<String> {
 /// tunnel routes them: its domain is as long as the one of the tunnel, or it
 /// lies below a wildcard.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn rival(tunnel: i32, domains: &[(i32, Domain)], wanted: &Wanted) -> Option<i32> {
+pub fn rival(tunnel: i32, domains: &[(i32, Domain)], wanted: &Wanted) -> Option<i32> {
     let (own, others): (Vec<_>, Vec<_>) = domains.iter().partition(|(link, _)| *link == tunnel);
     let wildcards = wanted.wildcards.iter().map(|w| (w, true));
     let exact = wanted.exact.iter().map(|e| (e, false));
@@ -165,6 +174,28 @@ fn judge(wanted: &Wanted, facts: Facts, link_name: impl Fn(i32) -> String) -> Dn
     }
 }
 
+/// Turn the facts of the system into the result. `None` means that
+/// systemd-resolved does not run. An error is not the same: it must not look
+/// like a system on which nothing has to be checked.
+#[cfg(target_os = "linux")]
+fn report(
+    wanted: &Wanted,
+    gathered: zbus::Result<Option<(Facts, Option<bool>)>>,
+    link_name: impl Fn(i32) -> String,
+) -> DnsCheck {
+    match gathered {
+        Ok(Some((facts, helper_running))) => DnsCheck {
+            helper_running,
+            ..judge(wanted, facts, link_name)
+        },
+        Ok(None) => DnsCheck::new(DnsState::Unsupported),
+        Err(e) => DnsCheck {
+            error: Some(e.to_string().chars().take(MAX_ERROR).collect()),
+            ..DnsCheck::new(DnsState::Failed)
+        },
+    }
+}
+
 /// Unit of the system service that sets the domains.
 #[cfg(target_os = "linux")]
 const HELPER_UNIT: &str = "ziti-desktop-helper.service";
@@ -175,8 +206,12 @@ pub fn run(status: &TunnelStatus) -> DnsCheck {
     use super::resolved::{link_name, Resolved};
 
     let wanted = wanted(status);
-    let gather = || -> zbus::Result<(Facts, Option<bool>)> {
+    let gather = || -> zbus::Result<Option<(Facts, Option<bool>)>> {
         let resolved = Resolved::connect()?;
+        // Asked first: the calls below would start a stopped systemd-resolved.
+        if !resolved.is_running()? {
+            return Ok(None);
+        }
         let server = status
             .ip_info
             .as_ref()
@@ -204,15 +239,9 @@ pub fn run(status: &TunnelStatus) -> DnsCheck {
             domains,
             lookups,
         };
-        Ok((facts, resolved.unit_active(HELPER_UNIT)))
+        Ok(Some((facts, resolved.unit_active(HELPER_UNIT))))
     };
-    match gather() {
-        Ok((facts, helper_running)) => DnsCheck {
-            helper_running,
-            ..judge(&wanted, facts, link_name)
-        },
-        Err(_) => DnsCheck::new(DnsState::Unsupported),
-    }
+    report(&wanted, gather(), link_name)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -368,6 +397,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn an_error_is_not_reported_as_a_system_without_the_service() {
+        let name = |link| format!("if{link}");
+        let result = report(&wanted(), Err(zbus::Error::InvalidReply), name);
+        assert_eq!(result.state, DnsState::Failed);
+        assert!(result.error.as_deref().is_some_and(|e| !e.is_empty()));
+        assert_eq!(serde_json::to_value(&result).unwrap()["state"], "failed");
+
+        let result = report(&wanted(), Ok(None), name);
+        assert_eq!(result.state, DnsState::Unsupported);
+        assert_eq!(result.error, None);
+    }
+
+    #[test]
     fn samples_are_spread_and_bounded() {
         assert!(sample(&[]).is_empty());
         assert_eq!(sample(&names(&["a", "b"])), names(&["a", "b"]));
@@ -384,5 +427,6 @@ mod tests {
         assert_eq!(json["notRoutedCount"], 2);
         assert_eq!(json["bypassed"][0]["interface"], "if3");
         assert!(json["helperRunning"].is_null());
+        assert!(json["error"].is_null());
     }
 }

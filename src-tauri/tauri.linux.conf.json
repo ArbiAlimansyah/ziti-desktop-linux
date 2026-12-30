@@ -7,7 +7,11 @@
     "linux": {
       "deb": {
         "files": {
-          "/usr/lib/systemd/system/ziti-desktop-helper.service": "packaging/ziti-desktop-helper.service"
+          "/usr/lib/systemd/system/ziti-desktop-helper.service": "packaging/ziti-desktop-helper.service",
+          "/usr/lib/tmpfiles.d/ziti-desktop.conf": "packaging/tmpfiles.conf",
+          "/usr/share/ziti-desktop/autostart.desktop": "packaging/autostart.desktop",
+          "/usr/share/doc/ziti-desktop/LICENSE": "../LICENSE",
+          "/usr/share/doc/ziti-desktop/NOTICE.md": "../NOTICE.md"
         },
         "postInstallScript": "packaging/postinst",
         "preRemoveScript": "packaging/prerm",

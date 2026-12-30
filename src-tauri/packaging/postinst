@@ -1,6 +1,7 @@
 #!/bin/sh
 # Starts the helper service and, once per installation, the tunnel itself, so
-# the user only has to sign in.
+# the user only has to sign in. Also puts the autostart file for all users in
+# place.
 set -e
 
 HELPER=ziti-desktop-helper.service
@@ -8,6 +9,14 @@ TUNNEL=ziti-edge-tunnel.service
 # Marks that this installation has set up the tunnel. An administrator who
 # switches it off afterwards keeps that choice through upgrades.
 STAMP=/var/lib/ziti-desktop/tunnel-set-up
+# Oldest tunnel that the app supports, as in the dependency of the package.
+MIN_TUNNEL=1.22.1
+
+# The user's own file of this name, written by the app, replaces the one here.
+AUTOSTART=/etc/xdg/autostart/ziti-desktop.desktop
+AUTOSTART_NEW=/usr/share/ziti-desktop/autostart.desktop
+# Copy of the file as the package installed it.
+AUTOSTART_NOTED=/var/lib/ziti-desktop/autostart.desktop
 
 case "$1" in
 configure | abort-upgrade | abort-deconfigure | abort-remove) ;;
@@ -31,10 +40,48 @@ if [ "$1" = configure ] && [ ! -e "$STAMP" ]; then
     : >"$STAMP"
 fi
 
+# The bundler of Tauri cannot declare configuration files, so this treats the
+# file the way dpkg would: a file that the administrator changed or deleted
+# stays as it is, any other one is brought up to date.
+if [ "$1" = configure ]; then
+    if [ -e "$AUTOSTART_NOTED" ]; then
+        cmp -s "$AUTOSTART_NOTED" "$AUTOSTART" && update_autostart=yes || update_autostart=no
+    else
+        [ -e "$AUTOSTART" ] && update_autostart=no || update_autostart=yes
+    fi
+    if [ "$update_autostart" = yes ]; then
+        install -D -m 0644 "$AUTOSTART_NEW" "$AUTOSTART"
+    fi
+    install -D -m 0644 "$AUTOSTART_NEW" "$AUTOSTART_NOTED"
+fi
+
+# Succeeds when the running tunnel is too old for the app. The package
+# ziti-edge-tunnel does not restart its service on an upgrade, so the old
+# program still runs. /proc leads to it although its file is replaced. It is
+# called as its own user, not as root.
+runs_old_tunnel() {
+    pid=$(systemctl show --property=MainPID --value "$TUNNEL" 2>/dev/null) || return 1
+    [ "${pid:-0}" -gt 0 ] || return 1
+    version=$(setpriv --reuid=ziti --regid=ziti --clear-groups \
+        timeout 10 /proc/self/fd/3 version 2>/dev/null 3<"/proc/$pid/exe") || return 1
+    version=${version#v}
+    case "$version" in
+    [0-9]*.[0-9]*) dpkg --compare-versions "$version" lt "$MIN_TUNNEL" ;;
+    *) return 1 ;;
+    esac
+}
+
 if [ -d /run/systemd/system ]; then
     systemctl --system daemon-reload >/dev/null || true
+    # Also corrects a directory that a user created before the tunnel started.
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/ziti-desktop.conf >/dev/null || true
     if [ "$set_up_tunnel" = yes ]; then
         deb-systemd-invoke start "$TUNNEL" >/dev/null || true
+    fi
+    # Never restart a supported tunnel: users would have to sign in again.
+    if [ "$1" = configure ] && runs_old_tunnel; then
+        echo "ziti-desktop: restarting ziti-edge-tunnel, $version is still running"
+        deb-systemd-invoke restart "$TUNNEL" >/dev/null || true
     fi
     deb-systemd-invoke restart "$HELPER" >/dev/null || true
 fi

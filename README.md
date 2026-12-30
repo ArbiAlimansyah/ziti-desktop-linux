@@ -24,12 +24,16 @@ The app needs `ziti-edge-tunnel` 1.22.1 or newer. The packages of this repositor
 sudo apt install ./ziti-desktop_*_amd64.deb
 ```
 
-This also installs and starts `ziti-edge-tunnel`. Nothing else needs to be set up: open the app and sign in. Ubuntu 22.04, 24.04 and 26.04 are tested.
+This also installs and starts `ziti-edge-tunnel`. Nothing else needs to be set up: open the app and sign in. Ubuntu 22.04, 24.04 and 26.04 are tested. When a `ziti-edge-tunnel` older than 1.22.1 is running, the installation updates and restarts it, which interrupts open connections once. A supported version keeps running.
+
+From the next login on, the app starts hidden in the panel for every user, see [Settings for all users](#settings-for-all-users).
 
 The package contains the system service `ziti-desktop-helper`. It runs as the user `ziti`, not as root, and does two things:
 
 - **It routes the names of your services to the tunnel.** `ziti-edge-tunnel` registers its DNS server with systemd-resolved, but without the names it is responsible for. The system then also asks the DNS server of the network. If that one answers with an IPv6 address, programs prefer it and connect around the tunnel. This happens with public names, and on phone hotspots with NAT64 for every name. The helper sets the names as routing domains of the tunnel interface and keeps them up to date. When the tunnel stops, all names use the network again. Names without a service keep going to the DNS server that is responsible for them, also with another VPN. A server that must be asked with encryption (`DNSOverTLS=yes`) is not asked for names below a service name, such as `www.app.example.com` for a service `app.example.com`; these are refused. See [ziti-tunnel-sdk-c#798](https://github.com/openziti/ziti-tunnel-sdk-c/issues/798).
-- **It gives the users of local desktop sessions access to the tunnel**, so nobody has to join the group `ziti`. The access ends with the session. On a computer where local users must not control the tunnel, switch the service off with `sudo systemctl disable --now ziti-desktop-helper`.
+- **It gives the users of local desktop sessions access to the tunnel**, so nobody has to join the group `ziti`. The access ends when the user logs out, but a connection that a program holds open at that time is not cut. A user in the background after a switch keeps the access. It can be switched off, see [Settings for all users](#settings-for-all-users).
+
+**On a shared laptop** the tunnel belongs to the computer, not to one user. Every user with a desktop session sees the identities of the others, can use their services, switch them off or remove them, and can add an identity whose services apply to the whole computer. While a user sets up MFA, programs of other logged-in users can read the secret and the recovery codes. Switch the access off when this is not acceptable.
 
 `ziti-desktop-helper --check` prints the state of the name resolution for the support. It changes nothing.
 
@@ -51,7 +55,17 @@ With `/etc/ziti-desktop/enrollment.json` the start page shows a sign-in button, 
 { "controllerUrl": "https://controller.example.com", "provider": "idp" }
 ```
 
-A user can have an own file in the app config directory (`~/.config/tech.chronolite.zitidesktop/`), which is used instead. `name` sets the name of the identity on this computer; the default is the account name.
+A user can have an own `enrollment.json` in the app config directory (`~/.config/tech.chronolite.zitidesktop/`), which is used instead. `name` sets the name of the identity on this computer; the default is the account name.
+
+`/etc/ziti-desktop/helper.json` switches the access of the desktop users to the tunnel off. The names of the services are still routed:
+
+```json
+{ "socketAccess": false }
+```
+
+The file has to be readable for the user `ziti` (mode 0644) and works within a few seconds. Members of the group `ziti` keep their access. All others can then neither sign in nor see the state of the tunnel in the app. Without the file, or when it is broken, the access stays on; the log of the service (`journalctl -u ziti-desktop-helper`) tells when the file is not used.
+
+`/etc/xdg/autostart/ziti-desktop.desktop` starts the app hidden in the panel when a user logs in. Delete the file to switch this off for all users, or change it; an upgrade keeps both choices. A file with the same name in `~/.config/autostart/` takes its place for one user.
 
 The app shows the daemon version under Settings. It warns on the start page when the daemon is older than 1.22.1.
 
