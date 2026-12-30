@@ -11,6 +11,7 @@ mod mfa;
 mod pause_control;
 mod power;
 mod prompts;
+mod report;
 mod services;
 mod settings;
 mod theme;
@@ -22,7 +23,7 @@ use ziti_desktop_core::{
     atomic_file, daemon, dns, identities, ipc, login, login_flow, login_gate, pause, problem_log,
 };
 
-use event_loop::{read_status, CONTACT, EVENT_LOG, NOTICE_PREFS};
+use event_loop::{read_status, CONTACT, EVENT_LINK, EVENT_LOG, NOTICE_PREFS, STATUS_LINK};
 use ipc::client::{Client, Request, DEFAULT_COMMAND_SOCKET};
 use ipc::expiry::EXPIRY_CACHE;
 use ipc::model::{is_authenticated, IdentityInfo, TunnelStatus};
@@ -33,7 +34,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
@@ -178,6 +179,38 @@ fn start_again(app: &AppHandle) {
     if let Err(e) = started {
         eprintln!("the app did not start again: {e}");
     }
+}
+
+/// Return a plain text report for the help desk; it works without the tunnel.
+#[tauri::command]
+async fn support_report(app: AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let info = app_info(app.clone(), app.state());
+        let status = read_status(&Client::new(DEFAULT_COMMAND_SOCKET));
+        let none = HashMap::new();
+        let view = status.as_ref().map(|status| {
+            StatusView::build(status, &[], &none, &none, |_| false)
+                .with_lost_contact(|id| CONTACT.is_lost(id, Instant::now()))
+        });
+        // Without a status the check still tells about the helper.
+        let dns = dns::check::run(&status.as_ref().cloned().unwrap_or_default());
+        Ok(report::text(&report::Facts {
+            time: SystemTime::now(),
+            app_version: &info.version,
+            update_pending: info.update_pending,
+            system: std::fs::read_to_string("/etc/os-release")
+                .ok()
+                .and_then(|text| report::system_name(&text)),
+            status: view.as_ref().map_err(|e| e.as_str()),
+            dns: serde_json::to_value(dns).unwrap_or_default(),
+            problems: [&STATUS_LINK, &EVENT_LINK]
+                .into_iter()
+                .filter_map(problem_log::ProblemLog::last)
+                .collect(),
+            events: &EVENT_LOG.newest_first(),
+        }))
+    })
+    .await
 }
 
 /// Start the external login of one identity and open the provider page in
@@ -513,6 +546,7 @@ fn main() {
             dns_alert,
             app_info,
             restart_app,
+            support_report,
             external_login,
             mfa_enroll,
             mfa_code,
