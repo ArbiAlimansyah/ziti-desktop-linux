@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod activity;
+#[cfg(target_os = "linux")]
+mod autostart;
 mod defaults;
 mod event_loop;
 mod login_clock;
@@ -332,15 +334,37 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
 /// Start argument of the login item; the window stays hidden in the panel.
 const HIDDEN_ARG: &str = "--hidden";
 
+/// The login item of the user and the one of the package.
+#[cfg(target_os = "linux")]
+fn login_item(app: &AppHandle) -> Result<autostart::LoginItem, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    Ok(autostart::LoginItem::new(
+        // The plugin always uses this directory.
+        &home.join(".config/autostart"),
+        Path::new(autostart::SYSTEM_DIR),
+        &app.package_info().name,
+    ))
+}
+
 /// Return true when the app starts at login.
 #[tauri::command]
 fn autostart_state(app: AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    return login_item(&app).map(|item| item.is_on());
+    #[cfg(not(target_os = "linux"))]
     app.autolaunch().is_enabled().map_err(|e| e.to_string())
 }
 
 /// Add or remove the login item of the app.
 #[tauri::command]
 fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if login_item(&app)?
+        .switch_system_item(on)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
     let manager = app.autolaunch();
     if on {
         manager.enable()
