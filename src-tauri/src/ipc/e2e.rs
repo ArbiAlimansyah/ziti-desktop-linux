@@ -104,10 +104,12 @@ fn e2e_lists_an_identity_that_has_not_signed_in() {
     .identifier;
 
     if version == "1.22.1" {
-        assert!(client.list_identities().expect("no list").is_empty());
+        let status = client.status().expect("status");
+        assert!(client.list_identities(&status).expect("no list").is_empty());
     } else {
         let (infos, host) = wait_for("signed-in identity in the list", || {
-            let infos = client.list_identities().expect("identity list");
+            let status = client.status().ok()?;
+            let infos = client.list_identities(&status).expect("identity list");
             let host = infos
                 .iter()
                 .map(|i| i.config.clone())

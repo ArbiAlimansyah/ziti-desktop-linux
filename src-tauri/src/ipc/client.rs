@@ -613,6 +613,25 @@ mod tests {
         (dir, handle)
     }
 
+    /// The window sorts errors by the start of these texts, see app/health.mjs
+    /// and app/connection.mjs. Change both sides together.
+    #[test]
+    fn error_texts_that_the_window_reads_stay_the_same() {
+        let starts = |e: IpcError, text: &str| assert!(e.to_string().starts_with(text), "{e}");
+        starts(
+            std::io::Error::from_raw_os_error(13).into(),
+            "tunnel socket not reachable: ",
+        );
+        assert!(std::io::Error::from_raw_os_error(13)
+            .to_string()
+            .ends_with("(os error 13)"));
+        starts(IpcError::Untrusted("x".into()), "tunnel socket not trusted");
+        starts(
+            IpcError::Daemon("x".into()),
+            "tunnel rejected the command: ",
+        );
+    }
+
     #[test]
     fn list_identities_is_not_sent_to_a_daemon_that_would_crash() {
         let status: TunnelStatus =

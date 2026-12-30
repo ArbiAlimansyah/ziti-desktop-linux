@@ -24,7 +24,7 @@ The app needs `ziti-edge-tunnel` 1.22.1 or newer. The packages of this repositor
 sudo apt install ./ziti-desktop_*_amd64.deb
 ```
 
-This also installs and starts `ziti-edge-tunnel`. Nothing else needs to be set up: open the app and sign in. Ubuntu 22.04, 24.04 and 26.04 are tested. When a `ziti-edge-tunnel` older than 1.22.1 is running, the installation updates and restarts it, which interrupts open connections once. A supported version keeps running.
+This also installs and starts `ziti-edge-tunnel`. Then open the app, choose "Add by URL" and enter the address of your controller. With an `enrollment.json` nobody has to type it, see [Settings for all users](#settings-for-all-users). Ubuntu 22.04, 24.04 and 26.04 are tested. When a `ziti-edge-tunnel` older than 1.22.1 is running, the installation updates and restarts it, which interrupts open connections once. A supported version keeps running.
 
 From the next login on, the app starts hidden in the panel for every user, see [Settings for all users](#settings-for-all-users).
 
@@ -36,16 +36,6 @@ The package contains the system service `ziti-desktop-helper`. It runs as the us
 **On a shared laptop** the tunnel belongs to the computer, not to one user. Every user with a desktop session sees the identities of the others, can use their services, switch them off or remove them, and can add an identity whose services apply to the whole computer. While a user sets up MFA, programs of other logged-in users can read the secret and the recovery codes. Switch the access off when this is not acceptable.
 
 `ziti-desktop-helper --check` prints the state of the name resolution for the support. It changes nothing.
-
-### Fedora and RHEL
-
-```sh
-sudo dnf install ./ziti-desktop-*.x86_64.rpm
-sudo systemctl enable --now ziti-edge-tunnel
-sudo usermod --append --groups ziti "$USER"      # then log out and in again
-```
-
-The `.rpm` and the `.AppImage` do not start the helper service. The app still warns when names bypass the tunnel. The `.AppImage` runs without installation and declares no dependencies.
 
 ### Settings for all users
 
@@ -68,6 +58,12 @@ The file has to be readable for the user `ziti` (mode 0644) and works within a f
 `/etc/xdg/autostart/ziti-desktop.desktop` starts the app hidden in the panel when a user logs in. Delete the file to switch this off for all users, or change it; an upgrade keeps both choices. A file with the same name in `~/.config/autostart/` takes its place for one user.
 
 The app shows the daemon version under Settings. It warns on the start page when the daemon is older than 1.22.1.
+
+## Support
+
+"Copy support report" under Settings collects the versions, the state of each identity, the DNS check and the last events. It contains the names of identities and services, but no tokens and no addresses.
+
+An administrator finds the logs with `journalctl -u ziti-edge-tunnel` and `journalctl -u ziti-desktop-helper`. At the levels debug and trace the log of the tunnel contains tokens, MFA codes and sign-in pages. The app hides such lines, `journalctl` does not. Do not pass them on.
 
 ## Verify a download
 
