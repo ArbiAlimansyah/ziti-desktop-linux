@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { describeDns, dnsNeedsAttention, dnsReport, dnsSummary, servicesKey } from '../app/dns.mjs'
+import { describeDns, dnsAlertStep, dnsNeedsAttention, dnsReport, dnsSummary, servicesKey } from '../app/dns.mjs'
 
 const base = {
   state: 'ok',
@@ -17,7 +17,7 @@ const leak = { ...base, state: 'bypassed', bypassed: [{ name: 'app.corp.test', a
 test('only real problems need attention', () => {
   for (const state of ['ok', 'idle', 'unsupported'])
     assert.equal(dnsNeedsAttention({ ...base, state }), false)
-  for (const state of ['bypassed', 'contested', 'not_routed'])
+  for (const state of ['bypassed', 'contested', 'not_routed', 'failed'])
     assert.equal(dnsNeedsAttention({ ...base, state }), true)
   assert.equal(dnsNeedsAttention(null), false)
   assert.equal(describeDns(base), null)
@@ -57,6 +57,31 @@ test('the report holds the facts for the support', () => {
   assert.match(report, /^Answers outside the Tunnel: app\.corp\.test = 64:ff9b::cb00:710a on wlan0$/m)
   assert.match(report, /^Helper service: not installed$/m)
   assert.match(report, /^Names without a route: 0$/m)
+})
+
+test('a failed check is not mistaken for a system without the check or a missing route', () => {
+  const failed = { ...base, state: 'failed', error: 'timed out' }
+  assert.equal(describeDns(failed).title, 'The DNS check did not work')
+  assert.equal(describeDns({ ...base, state: 'something_new' }).title, 'The DNS check did not work')
+  assert.equal(dnsSummary(failed), 'DNS: the check did not work (timed out).')
+  assert.equal(dnsSummary({ ...failed, error: null }), 'DNS: the check did not work.')
+  assert.match(dnsReport(failed, '', 'now'), /^Check error: timed out$/m)
+  assert.doesNotMatch(dnsReport(base, '', 'now'), /Check error/)
+})
+
+test('a desktop notice needs two looks that agree', () => {
+  assert.equal(dnsAlertStep('bypassed', 'ok', null), 'confirm')
+  assert.equal(dnsAlertStep('bypassed', null, null), 'confirm')
+  assert.equal(dnsAlertStep('bypassed', 'contested', null), 'alert')
+  assert.equal(dnsAlertStep('contested', 'contested', null), 'alert')
+  for (const state of ['ok', 'idle', 'unsupported', 'not_routed', 'failed', null])
+    assert.equal(dnsAlertStep(state, 'bypassed', null), null)
+})
+
+test('one problem gives one desktop notice, a worse one a second', () => {
+  assert.equal(dnsAlertStep('contested', 'contested', 'contested'), null)
+  assert.equal(dnsAlertStep('contested', 'bypassed', 'bypassed'), null)
+  assert.equal(dnsAlertStep('bypassed', 'contested', 'contested'), 'alert')
 })
 
 test('the services key changes with active services only', () => {
