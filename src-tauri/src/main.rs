@@ -4,6 +4,7 @@ mod activity;
 #[cfg(target_os = "linux")]
 mod autostart;
 mod defaults;
+mod dns_alert;
 mod event_loop;
 mod login_clock;
 mod mfa;
@@ -29,6 +30,7 @@ use login_gate::LOGIN_GATE;
 use settings::{Settings, SettingsStore};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
@@ -107,6 +109,7 @@ async fn tunnel_status(app: AppHandle) -> Result<StatusView, String> {
 async fn dns_check() -> Result<dns::check::DnsCheck, String> {
     blocking(|| {
         let check = check_dns()?;
+        DNS_ALERT.follow(check.state);
         Ok(check)
     })
     .await
@@ -114,6 +117,22 @@ async fn dns_check() -> Result<dns::check::DnsCheck, String> {
 
 fn check_dns() -> Result<dns::check::DnsCheck, String> {
     read_status(&Client::new(DEFAULT_COMMAND_SOCKET)).map(|status| dns::check::run(&status))
+}
+
+static DNS_ALERT: LazyLock<dns_alert::DnsAlert> = LazyLock::new(Default::default);
+
+/// Check the names again and show a desktop notice when they bypass the tunnel
+/// or another program claims them, once per problem.
+#[tauri::command]
+async fn dns_alert(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let check = check_dns()?;
+        if let Some(notice) = DNS_ALERT.notice(check.state, check.contested_by.as_deref()) {
+            event_loop::show(&app, &notice);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Start the external login of one identity and open the provider page in
@@ -444,6 +463,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             tunnel_status,
             dns_check,
+            dns_alert,
             external_login,
             mfa_enroll,
             mfa_code,
