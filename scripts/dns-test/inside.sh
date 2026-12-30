@@ -63,6 +63,14 @@ is_page() {
     [ "$(page "$1")" = "$2" ]
 }
 tunnel_up() { [ -n "$(link)" ] && addresses app.corp.test | grep -q '^100\.'; }
+# log_lines <text>: number of lines in the log of the helper with the text
+log_lines() { journalctl -u ziti-desktop-helper --no-pager -o cat | grep -cF -- "$1" || true; }
+more_lines() { [ "$(log_lines "$1")" -gt "$2" ]; }
+# passes_on: the tunnel has a server for names without a service
+passes_on() { resolvectl query --cache=no -i "$(link)" www.app.corp.test >/dev/null 2>&1; }
+passes_nothing_on() { ! passes_on; }
+no_domains() { [ -z "$(resolvectl domain "$1" | sed 's/^[^:]*://' | tr -d ' ')" ]; }
+default_route() { resolvectl default-route "$(link)" | grep "$1\$" >/dev/null; }
 helper_active() { systemctl is-active --quiet ziti-desktop-helper; }
 
 # `ip netns exec` mounts /sys again, which a rootless container may not do.
@@ -201,6 +209,13 @@ check "the helper runs as the user ziti, not as root" until_true 10 runs_as_ziti
 until_true 60 tunnel_up || true
 check "exact names are routed to the tunnel" until_true 30 routed app.corp.test
 check "wildcards are routed to the tunnel" until_true 10 routed stg.corp.test
+autostart=/etc/xdg/autostart/ziti-desktop.desktop
+check "the app starts at the login of every user" grep -qx 'Exec=/usr/bin/ziti-desktop --hidden' "$autostart"
+# Container images leave out the documentation, so the package itself is read.
+dpkg-deb -c "$deb" >"$work/files.txt"
+for file in LICENSE NOTICE.md; do
+    check "the package has the file $file" grep -q "usr/share/doc/ziti-desktop/$file\$" "$work/files.txt"
+done
 
 say "names after the install"
 check "0 of 100 lookups leak: exact name" no_leak app.corp.test 100
@@ -309,6 +324,33 @@ check "a domain set by someone else is kept" routed keep.example
 resolvectl domain "$(link)" ""
 until_true 6 routed app.corp.test || true
 
+say "domains of others that cover all names"
+systemctl stop ziti-desktop-helper
+check "the tunnel alone refuses other names" passes_nothing_on
+resolvectl domain "$(link)" '~corp.test'
+systemctl start ziti-desktop-helper
+check "with the helper it passes them on" until_true 20 passes_on
+check "the helper has no domain to note" test ! -e /run/ziti-desktop-helper/domains.json
+systemctl stop ziti-desktop-helper
+check "a stop takes the server away from the tunnel all the same" passes_nothing_on
+resolvectl domain "$(link)" ""
+systemctl start ziti-desktop-helper
+until_true 20 routed app.corp.test || true
+
+say "more names than the system takes"
+service many "$(seq -s, -f '"h%g.many.test"' 1001 1245)"
+check "the tunnel becomes a default route" until_true 60 default_route yes
+"$ziti" edge delete service many >/dev/null
+check "it is none after the names are gone" until_true 90 default_route no
+check "names are routed" until_true 10 routed app.corp.test
+systemctl restart ziti-desktop-helper
+until_true 20 routed app.corp.test || true
+check "it is none after a restart of the helper" until_true 10 default_route no
+systemctl stop ziti-desktop-helper
+check "it is one again without the helper" default_route yes
+check "the tunnel answers without the helper" until_true 10 tunnel_up
+systemctl start ziti-desktop-helper
+
 say "restart of the tunnel"
 systemctl restart ziti-edge-tunnel
 check "names are routed again" until_true 60 routed app.corp.test
@@ -318,6 +360,37 @@ say "restart of systemd-resolved"
 systemctl restart systemd-resolved
 sleep 1
 check "names are routed again" until_true 60 routed app.corp.test
+
+say "a network that hands out the DNS address of the tunnel"
+tunnel_dns=$(resolvectl dns "$(link)" | sed 's/^[^:]*: *//')
+resolvectl dns wlan0 172.20.10.1 "$tunnel_dns"
+resolvectl dns vpn0 "$tunnel_dns"
+resolvectl default-route vpn0 no
+# systemd-resolved lists the interfaces in an order that changes with each start.
+for n in 1 2 3; do
+    systemctl restart systemd-resolved
+    sleep 1
+    resolvectl domain "$(link)" ""
+    check "start $n: names are routed to the tunnel" until_true 20 routed app.corp.test
+    sleep 4
+    check "start $n: the other interfaces get no names" eval "no_domains wlan0 && no_domains vpn0"
+done
+check "the check of the app takes the right interface" until_true 10 state "ok 0 True"
+check "0 of 30 lookups leak" no_leak app.corp.test 30
+check "names below an exact name still use the network" until_true 10 page_now www.app.corp.test BYPASS
+resolvectl dns wlan0 172.20.10.1
+resolvectl dns vpn0 ""
+
+say "a network with the name of a service as its search domain"
+claims=$(log_lines "wlan0 claims names")
+releases=$(log_lines "no other interface claims names")
+resolvectl domain wlan0 app.corp.test
+check "the helper logs it" until_true 10 more_lines "wlan0 claims names" "$claims"
+sleep 7
+check "it logs it once" test "$(log_lines "wlan0 claims names")" = "$((claims + 1))"
+check "the domain of the network stays" eval "! no_domains wlan0"
+resolvectl domain wlan0 ""
+check "it logs the end" until_true 10 more_lines "no other interface claims names" "$releases"
 
 say "a tunnel with a DNS server from its administrator"
 mkdir -p /etc/systemd/system/ziti-edge-tunnel.service.d
@@ -379,6 +452,17 @@ until_true 20 routed app.corp.test || true
 say "access of the desktop user"
 "$here/session.sh" person || bad "session of the desktop user"
 
+say "a user creates the directory of the sockets before the tunnel"
+systemctl stop ziti-edge-tunnel
+rm -rf /tmp/.ziti
+runuser -u person -- mkdir /tmp/.ziti
+check "the helper logs it" until_true 10 more_lines "belongs to another user" 0
+# The same call as at boot, where it runs before any login.
+systemd-tmpfiles --create ziti-desktop.conf
+check "the directory belongs to the tunnel" test "$(stat -c %U:%G:%a /tmp/.ziti)" = ziti:ziti:750
+systemctl start ziti-edge-tunnel
+check "names are routed after the start" until_true 60 routed app.corp.test
+
 say "sandbox of the helper"
 systemd-analyze security --no-pager ziti-desktop-helper 2>/dev/null | tail -1 | sed 's/^/  /'
 pid=$(systemctl show -p MainPID --value ziti-desktop-helper)
@@ -395,6 +479,7 @@ check "the tunnel keeps running through an upgrade" test "$since" = "$(systemctl
 until_true 20 routed app.corp.test || true
 apt-get remove -y ziti-desktop >"$work/remove.log" 2>&1
 check "the package leaves no domains behind" not_routed app.corp.test
+check "the package leaves no autostart file behind" test ! -e "$autostart"
 check "the tunnel refuses other names again, as before the package" bash -c '! resolvectl query --cache=no -i "$(ls /sys/class/net | grep ^ziti)" www.app.corp.test >/dev/null 2>&1'
 check "the tunnel still runs after the removal" systemctl is-active --quiet ziti-edge-tunnel
 check "no access list is left" bash -c '! getfacl -cp /tmp/.ziti 2>/dev/null | grep -q "^user:[^:]"'
@@ -413,8 +498,29 @@ systemctl disable --now ziti-edge-tunnel >/dev/null 2>&1
 apt-get install -y --reinstall "$deb" >/dev/null 2>&1
 check "a tunnel that was switched off stays off in the next upgrade" bash -c '! systemctl is-active --quiet ziti-edge-tunnel && ! systemctl is-enabled --quiet ziti-edge-tunnel'
 
+say "autostart file of the administrator"
+check "an upgrade from a version without the file brings it" test -e "$autostart"
+rm -f "$autostart"
+apt-get install -y --reinstall "$deb" >/dev/null 2>&1
+check "a deleted file stays away in an upgrade" test ! -e "$autostart"
+echo "Hidden=true" >"$autostart"
+apt-get install -y --reinstall "$deb" >/dev/null 2>&1
+check "a changed file stays as it is in an upgrade" test "$(cat "$autostart")" = "Hidden=true"
+
 apt-get purge -y ziti-desktop >"$work/purge.log" 2>&1
 check "purge leaves no unit behind" bash -c '! systemctl cat ziti-desktop-helper >/dev/null 2>&1'
+check "purge leaves no other file behind" test ! -e "$autostart" -a ! -e /var/lib/ziti-desktop -a ! -e /usr/share/ziti-desktop -a ! -e /usr/lib/tmpfiles.d/ziti-desktop.conf
+
+say "install while an older tunnel runs"
+running_tunnel() { "/proc/$(systemctl show -p MainPID --value ziti-edge-tunnel)/exe" version 2>/dev/null; }
+runs_version() { [ "$(running_tunnel)" = "v$1" ]; }
+dpkg --force-downgrade -i /opt/old/*.deb >"$work/downgrade.log" 2>&1 || tail -5 "$work/downgrade.log"
+systemctl daemon-reload
+systemctl enable --now ziti-edge-tunnel >/dev/null 2>&1
+check "the old tunnel runs" until_true 20 runs_version 1.20.0
+apt-get install -y /opt/debs/ziti-edge-tunnel_*.deb "$deb" >"$work/old-tunnel.log" 2>&1 || tail -5 "$work/old-tunnel.log"
+new=$(dpkg-query -W -f='${Version}' ziti-edge-tunnel)
+check "version $new runs after the install" until_true 20 runs_version "$new"
 
 say "log of the helper"
 journalctl -u ziti-desktop-helper --no-pager -o cat | sort | uniq -c | sort -rn | head -15 | sed 's/^/  /'
