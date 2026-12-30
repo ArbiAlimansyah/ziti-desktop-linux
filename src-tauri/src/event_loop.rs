@@ -7,6 +7,7 @@ use crate::ipc::events::NoticePrefs;
 use crate::ipc::events::{changes_view, notice_for, read_events, Throttle, DEFAULT_EVENT_SOCKET};
 use crate::ipc::model::Event;
 use crate::login_clock::{unix_now, LOGIN_CLOCK};
+use crate::pause_control;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri::Emitter;
@@ -71,6 +72,7 @@ fn handle_event(app: &AppHandle, event: &Event, notices: &mut Throttle, refreshe
         // Record logins and expiries while the window is closed too.
         if let Ok(status) = Client::new(DEFAULT_COMMAND_SOCKET).status() {
             LOGIN_CLOCK.observe(&status, unix_now());
+            pause_control::follow_status(app, &status);
         }
         let _ = app.emit("tunnel-event", ());
     }

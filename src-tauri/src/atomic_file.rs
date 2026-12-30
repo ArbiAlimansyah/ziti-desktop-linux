@@ -1,11 +1,11 @@
 //! Atomic file replacement for the state files of the app.
 //!
 //! The content goes to a temporary file next to the target first and then
-//! replaces the target with one rename. A crash or a full disk leaves either
-//! the old or the new file, never a truncated one.
+//! replaces the target with one rename. A crash, a full disk or a power loss
+//! leaves either the old or the new file, never a truncated one.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 /// Write `content` to `path` through a temporary file and a rename; create
@@ -17,7 +17,12 @@ pub fn write(path: &Path, content: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = Path::new(&tmp);
-    if let Err(e) = fs::write(tmp, content).and_then(|()| fs::rename(tmp, path)) {
+    let written = fs::File::create(tmp).and_then(|mut file| {
+        file.write_all(content)?;
+        // Without this the rename can reach the disk before the content.
+        file.sync_all()
+    });
+    if let Err(e) = written.and_then(|()| fs::rename(tmp, path)) {
         let _ = fs::remove_file(tmp);
         return Err(e);
     }

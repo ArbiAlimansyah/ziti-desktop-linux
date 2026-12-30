@@ -80,10 +80,11 @@ fn exact_login_ends(
 
 /// Read the daemon status and return the view model for the window.
 #[tauri::command]
-async fn tunnel_status() -> Result<StatusView, String> {
-    blocking(|| {
+async fn tunnel_status(app: AppHandle) -> Result<StatusView, String> {
+    blocking(move || {
         let client = Client::new(DEFAULT_COMMAND_SOCKET);
         let status = fresh_status(&client)?;
+        pause_control::follow_status(&app, &status);
         // Older daemons reject or lack ListIdentities; the view then shows no login state.
         let infos = client.list_identities(&status).unwrap_or_default();
         let now = login_clock::unix_now();
@@ -201,28 +202,6 @@ async fn open_service(
     open_url(&app, &url)
 }
 
-/// Send one identity command on a blocking thread and map every error to text.
-async fn run_identity_command(
-    check: impl FnOnce(&Client) -> Result<Request, String> + Send + 'static,
-) -> Result<(), String> {
-    blocking(move || {
-        let client = Client::new(DEFAULT_COMMAND_SOCKET);
-        let request = check(&client)?;
-        client.send(&request).map(|_| ()).map_err(|e| e.to_string())
-    })
-    .await
-}
-
-/// Switch one identity on or off. The identifier must be in a fresh status.
-#[tauri::command]
-async fn set_identity_enabled(identifier: String, on: bool) -> Result<(), String> {
-    run_identity_command(move |client| {
-        identities::check_known(&fresh_status(client)?, &identifier)?;
-        Ok(Request::IdentityOnOff { identifier, on })
-    })
-    .await
-}
-
 /// Remove one identity from the daemon. The identifier must be in a fresh status.
 #[tauri::command]
 async fn remove_identity(identifier: String) -> Result<(), String> {
@@ -241,11 +220,14 @@ async fn remove_identity(identifier: String) -> Result<(), String> {
 async fn add_identity(name: String, jwt: String) -> Result<(), String> {
     identities::check_file_name(&name)?;
     let jwt = identities::checked_jwt(&jwt)?;
-    run_identity_command(move |_| {
-        Ok(Request::AddIdentity {
-            file_name: name,
-            jwt,
-        })
+    blocking(move || {
+        Client::new(DEFAULT_COMMAND_SOCKET)
+            .send(&Request::AddIdentity {
+                file_name: name,
+                jwt,
+            })
+            .map(drop)
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -382,8 +364,9 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            // The first status corrects this, see `follow_status`.
             let paused = pause_control::pause_store(app.handle())
-                .map(|s| s.is_paused())
+                .map(|s| s.exists())
                 .unwrap_or(false);
             if let Ok(store) = settings_store(app.handle()) {
                 apply_notice_prefs(&store.load());
@@ -426,7 +409,7 @@ fn main() {
             save_settings,
             open_service,
             system_dark,
-            set_identity_enabled,
+            pause_control::set_identity_enabled,
             remove_identity,
             add_identity,
             add_identity_url,

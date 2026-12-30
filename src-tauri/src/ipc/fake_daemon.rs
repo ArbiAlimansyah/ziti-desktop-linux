@@ -100,6 +100,11 @@ impl FakeDaemon {
     pub fn sent(&self) -> Vec<String> {
         self.sent.lock().unwrap().clone()
     }
+
+    /// Return a directory for the state files of a test.
+    pub fn dir(&self) -> &std::path::Path {
+        self.dir.path()
+    }
 }
 
 impl Drop for FakeDaemon {
