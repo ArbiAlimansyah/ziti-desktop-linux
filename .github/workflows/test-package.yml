@@ -1,0 +1,50 @@
+# Tests of a built .deb package. The ci workflow calls it for its own build and
+# the release workflow for the files it publishes, so both run the same tests.
+name: test-package
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: Artifact name without the runner at its end, for example linux-deb.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # Fresh Ubuntu: the .deb must pull in ziti-edge-tunnel from the OpenZiti
+  # repository and the app binary must find its libraries.
+  install-test-deb:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        ubuntu: ['22.04', '24.04', '26.04']
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}-${{ matrix.runner }}
+          path: dist
+      - name: Install the .deb in a fresh container
+        run: docker run --rm -v "$PWD:/w" -w /w ubuntu:${{ matrix.ubuntu }} scripts/install-test/deb.sh "$(ls dist/*.deb)"
+
+  # The helper service against a real tunnel, next to a network that answers
+  # with IPv6 addresses like a phone hotspot, see scripts/dns-test/.
+  dns-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['22.04', '24.04', '26.04']
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}-ubuntu-latest
+          path: dist
+      - name: Test name resolution with the installed package
+        run: PODMAN="sudo podman" scripts/dns-test/run.sh dist/*.deb ${{ matrix.ubuntu }}
