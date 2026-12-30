@@ -562,6 +562,7 @@ fn parse_reply(line: &str) -> Result<Value, IpcError> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::super::fake_daemon::tempdir;
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::thread;
@@ -946,33 +947,5 @@ mod tests {
             parse_reply("not json"),
             Err(IpcError::Protocol(_))
         ));
-    }
-
-    /// Minimal self-cleaning temporary directory for socket tests.
-    mod tempdir {
-        use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicU32, Ordering};
-
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-        pub struct Dir(PathBuf);
-
-        impl Dir {
-            pub fn new() -> Self {
-                let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-                let path = std::env::temp_dir().join(format!("zd-test-{}-{n}", std::process::id()));
-                std::fs::create_dir_all(&path).unwrap();
-                Dir(path)
-            }
-            pub fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
     }
 }

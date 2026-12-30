@@ -226,15 +226,14 @@ async fn set_identity_enabled(identifier: String, on: bool) -> Result<(), String
 /// Remove one identity from the daemon. The identifier must be in a fresh status.
 #[tauri::command]
 async fn remove_identity(identifier: String) -> Result<(), String> {
-    let removed = identifier.clone();
-    run_identity_command(move |client| {
-        identities::check_known(&fresh_status(client)?, &identifier)?;
-        Ok(Request::RemoveIdentity { identifier })
+    blocking(move || {
+        login_flow::remove_identity(
+            &Client::new(DEFAULT_COMMAND_SOCKET),
+            &LOGIN_GATE,
+            &identifier,
+        )
     })
-    .await?;
-    // Nobody can finish its login any more, so it must not block the next one.
-    LOGIN_GATE.release(&removed);
-    Ok(())
+    .await
 }
 
 /// Enroll a new identity from the content of a token file.
@@ -252,7 +251,8 @@ async fn add_identity(name: String, jwt: String) -> Result<(), String> {
 }
 
 /// Add an identity by controller URL and open the sign-in page of its identity
-/// provider. `enroll` registers a new identity at the controller.
+/// provider. `enroll` registers a new identity at the controller. Returns the
+/// identifier of the identity that signs in.
 #[tauri::command]
 async fn add_identity_url(
     app: AppHandle,
@@ -260,11 +260,11 @@ async fn add_identity_url(
     url: String,
     provider: String,
     enroll: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     identities::check_file_name(&name)?;
     let url = identities::checked_controller_url(&url)?;
     let provider = identities::checked_provider(&provider)?;
-    let raw = blocking(move || {
+    let (identifier, raw) = blocking(move || {
         let client = Client::new(DEFAULT_COMMAND_SOCKET);
         if enroll {
             login_flow::enroll_new_identity(&client, &LOGIN_GATE, &name, &url, provider.as_deref())
@@ -283,7 +283,8 @@ async fn add_identity_url(
     open_url(
         &app,
         &login::with_fresh_login(login::checked_login_url(&raw)?),
-    )
+    )?;
+    Ok(identifier)
 }
 
 /// Return the prefill of the "Add by URL" form and of the welcome card.
