@@ -15,6 +15,7 @@ mod services;
 mod settings;
 mod theme;
 mod tray;
+mod update;
 mod view;
 
 use ziti_desktop_core::{
@@ -30,9 +31,10 @@ use login_gate::LOGIN_GATE;
 use settings::{Settings, SettingsStore};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
 use view::StatusView;
@@ -133,6 +135,49 @@ async fn dns_alert(app: AppHandle) -> Result<(), String> {
         Ok(())
     })
     .await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfo {
+    version: String,
+    /// The program file was replaced since the app started.
+    update_pending: bool,
+}
+
+#[tauri::command]
+fn app_info(app: AppHandle, program: State<update::ProgramFile>) -> AppInfo {
+    AppInfo {
+        version: app.package_info().version.to_string(),
+        update_pending: program.was_replaced(),
+    }
+}
+
+/// The app has to start again after its end, see `start_again`.
+static RESTART: AtomicBool = AtomicBool::new(false);
+
+/// End the app and start it again. The tunnel is not touched.
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    RESTART.store(true, Ordering::Relaxed);
+    app.exit(0);
+}
+
+/// Start the program file once more. `AppHandle::request_restart` does the same,
+/// but it repeats all arguments, so an app from the login item would come back
+/// without its window.
+fn start_again(app: &AppHandle) {
+    // Frees the name of the single instance, otherwise the new one ends.
+    app.cleanup_before_exit();
+    let env = app.env();
+    let started = tauri::process::current_binary(&env).and_then(|path| {
+        std::process::Command::new(path)
+            .args(update::restart_args(&env.args_os, HIDDEN_ARG))
+            .spawn()
+    });
+    if let Err(e) = started {
+        eprintln!("the app did not start again: {e}");
+    }
 }
 
 /// Start the external login of one identity and open the provider page in
@@ -418,6 +463,8 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            let program = tauri::process::current_binary(&app.env()).unwrap_or_default();
+            app.manage(update::ProgramFile::at(program));
             // The first status corrects this, see `follow_status`.
             let paused = pause_control::pause_store(app.handle())
                 .map(|s| s.exists())
@@ -464,6 +511,8 @@ fn main() {
             tunnel_status,
             dns_check,
             dns_alert,
+            app_info,
+            restart_app,
             external_login,
             mfa_enroll,
             mfa_code,
@@ -487,6 +536,11 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build application")
         .run(|_app, _event| {
+            if let tauri::RunEvent::Exit = _event {
+                if RESTART.load(Ordering::Relaxed) {
+                    start_again(_app);
+                }
+            }
             // macOS: a click on the Dock icon shows the hidden window again.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = _event {
