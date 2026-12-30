@@ -34,7 +34,7 @@ fn e2e_windows_status_over_the_command_pipe() {
         "the test daemon has no identities"
     );
     client
-        .list_identities()
+        .list_identities(&status)
         .expect("identity list over the pipe");
 }
 

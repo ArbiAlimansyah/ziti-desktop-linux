@@ -91,7 +91,7 @@ async fn tunnel_status() -> Result<StatusView, String> {
         let client = Client::new(DEFAULT_COMMAND_SOCKET);
         let status = fresh_status(&client)?;
         // Older daemons reject or lack ListIdentities; the view then shows no login state.
-        let infos = client.list_identities().unwrap_or_default();
+        let infos = client.list_identities(&status).unwrap_or_default();
         let now = login_clock::unix_now();
         let ends = login_clock::LOGIN_CLOCK.observe(&status, now);
         let exact = exact_login_ends(&client, &status, &infos, now);
@@ -138,15 +138,11 @@ async fn start_external_login(
 ) -> Result<(), String> {
     let raw = blocking(move || {
         let client = Client::new(DEFAULT_COMMAND_SOCKET);
-        let infos = client.list_identities().unwrap_or_default();
+        let status = fresh_status(&client)?;
+        let infos = client.list_identities(&status).unwrap_or_default();
         let refreshable = is_authenticated(&infos, &identifier)
             && matches!(client.login_expiry(&identifier), Ok(Some(_)));
-        login::check_login_request(
-            &fresh_status(&client)?,
-            &identifier,
-            provider.as_deref(),
-            refreshable,
-        )?;
+        login::check_login_request(&status, &identifier, provider.as_deref(), refreshable)?;
         login_gate::LOGIN_GATE.start(
             &identifier,
             Instant::now(),
@@ -362,7 +358,10 @@ async fn add_identity_url(
 
 /// Claim the single browser login for `key` during `window`.
 fn claim_login(client: &Client, key: &str, window: Duration) -> Result<(), String> {
-    let infos = client.list_identities().unwrap_or_default();
+    let infos = fresh_status(client)
+        .ok()
+        .and_then(|status| client.list_identities(&status).ok())
+        .unwrap_or_default();
     login_gate::LOGIN_GATE.start(key, Instant::now(), window, |other| {
         !is_authenticated(&infos, other)
     })
