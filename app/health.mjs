@@ -5,6 +5,18 @@ const HEALTH = {
   ext_login_expired: { label: 'Login expired', tone: 'danger', warn: true },
   mfa_needed: { label: 'MFA code needed', tone: 'warning', warn: true },
   no_services: { label: 'No services', tone: 'warning', warn: true },
+  unreachable: { label: 'No contact', tone: 'warning', warn: true },
+}
+
+const HINTS = {
+  // The daemon gives no reason, so the text names no cause as certain.
+  unreachable: 'The Tunnel cannot reach its controller, so services may not open. Check your internet connection. If websites open but this stays, ask your IT support.',
+  ext_login_expired: 'After "Login again", finish the sign-in in the browser within one minute.',
+}
+
+/** Return one line about what the user can do in a health state, or null. */
+export function healthHint(health) {
+  return HINTS[health] ?? null
 }
 
 /** Return label, tone and warning flag for a health state; unknown states count as warnings. */
@@ -158,6 +170,15 @@ export function mfaStep(identity) {
   return mfa.codeDueIn != null && mfa.codeDueIn <= MFA_RENEW_SECONDS ? 'renew' : null
 }
 
+/**
+ * Return true when a waiting identity may already have MFA. Daemons without
+ * `AuthNeeds` read this from the controller only after a complete login, so on
+ * a new computer they report "no MFA" although only the code is missing.
+ */
+export function mayHaveMfa(identity) {
+  return mfaStep(identity) === 'enroll' && identity.auth?.needs !== 'totp_enroll'
+}
+
 /** Return the time until the next MFA code, or null without an MFA timeout. */
 export function mfaDueText(mfa) {
   if (!mfa.enabled || mfa.codeDueIn == null)
@@ -172,16 +193,24 @@ export function groupKey(secret) {
   return secret.match(/.{1,4}/g)?.join(' ') ?? ''
 }
 
+const REJECTED = 'tunnel rejected the command: '
+/** Text of the daemon for a wrong code (`ZITI_MFA_INVALID_TOKEN`). */
+const WRONG_CODE = 'the token provided was invalid'
+
 /**
- * Return the message for a failed MFA code: null when the daemon or the
- * format check refused the code itself, else the error text, because then the
- * code was never checked (daemon down, socket not trusted).
+ * Return the message for a failed MFA code. `hint` says what to do about a
+ * wrong code. The daemon also refuses a code for other reasons, for example
+ * without a connection to the controller, so its own text follows the hint.
+ * Any other error means that the code was never checked and is shown alone.
  */
-export function mfaCodeFailure(error) {
+export function mfaCodeFailure(error, hint) {
   const text = String(error)
-  if (text.startsWith('tunnel rejected the command') || text.startsWith('code must be'))
-    return null
-  return text
+  if (text.startsWith('code must be'))
+    return hint
+  if (!text.startsWith(REJECTED))
+    return text
+  const reason = text.slice(REJECTED.length).trim()
+  return !reason || reason === WRONG_CODE ? hint : `${hint} The Tunnel reports: ${reason}`
 }
 
 /** Format a time in ms: time only for today, short date and time otherwise. */

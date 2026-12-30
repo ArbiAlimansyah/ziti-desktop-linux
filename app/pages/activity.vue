@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useSeoMeta } from '#imports'
-import { filterByName, filterEntries, formatTime, levelName, levelTone, routerNames } from '../activity.mjs'
+import { emptyJournalText, filterByName, filterEntries, formatTime, levelName, levelTone, routerNames } from '../activity.mjs'
 import { useTunnelStatus } from '../composables/useTunnelStatus'
 
 useSeoMeta({ title: 'Activity', description: 'Tunnel events and service log.' })
@@ -63,6 +63,7 @@ async function loadJournal() {
   }
   catch (e) {
     journalError.value = String(e)
+    journal.value = []
   }
   finally {
     loading.value = false
@@ -130,7 +131,7 @@ onBeforeUnmount(() => {
               Events the Tunnel reported since the app started. Up to 500 entries.
             </p>
             <p v-if="!shownEvents.length" class="muted">
-              No events yet.
+              {{ events.length ? 'No event matches the filter.' : 'No events yet.' }}
             </p>
             <ol class="log">
               <li v-for="(e, i) in shownEvents" :key="i" class="log__row">
@@ -145,9 +146,12 @@ onBeforeUnmount(() => {
             <p class="muted activity__hint">
               Newest {{ JOURNAL_LINES }} lines of the Tunnel service log (ziti-edge-tunnel), newest first.
             </p>
-            <UiAlert v-if="journalError" tone="danger">
-              {{ journalError }}
-            </UiAlert>
+            <ProblemAlert v-if="journalError" title="The app cannot show the service log" :details="journalError">
+              Usually only an administrator may read it. If you need help, open "Settings", choose "Copy support report" and send the report to your IT support.
+            </ProblemAlert>
+            <p v-else-if="!shownJournal.length" role="status" class="muted">
+              {{ loading ? 'Reading the service log...' : emptyJournalText(journal.length, maxLevel) }}
+            </p>
             <ol class="log">
               <li v-for="(l, i) in shownJournal" :key="i" class="log__row log__row--journal">
                 <time class="log__time">{{ formatTime(l.timeMs) }}</time>

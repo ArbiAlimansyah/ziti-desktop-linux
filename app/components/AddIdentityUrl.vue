@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { invoke } from '@tauri-apps/api/core'
 import { ref, watch } from 'vue'
+import { enrollmentDefaults } from '../composables/enrollmentDefaults'
+import { useTunnelStatus } from '../composables/useTunnelStatus'
 import { validIdentityName } from '../identities.mjs'
 
 const emit = defineEmits<{ added: [] }>()
 const open = defineModel<boolean>('open', { required: true })
+
+const { addByUrl } = useTunnelStatus()
 
 const MODES = [
   { value: 'known', label: 'Already registered' },
@@ -16,6 +19,7 @@ const url = ref('')
 const name = ref('')
 const provider = ref('')
 const error = ref<string | null>(null)
+const problem = ref<string | null>(null)
 const busy = ref(false)
 
 watch(open, async (isOpen) => {
@@ -23,7 +27,8 @@ watch(open, async (isOpen) => {
     return
   error.value = null
   name.value = ''
-  const defaults = await invoke<{ controllerUrl: string, provider: string, name: string }>('enrollment_defaults').catch(() => null)
+  const defaults = await enrollmentDefaults()
+  problem.value = defaults?.problem ?? null
   // The account name of the user, so only the address has to be typed.
   name.value ||= defaults?.name ?? ''
   url.value ||= defaults?.controllerUrl ?? ''
@@ -38,7 +43,7 @@ async function add() {
   }
   busy.value = true
   try {
-    await invoke('add_identity_url', { name: name.value, url: url.value, provider: provider.value, enroll: mode.value === 'new' })
+    await addByUrl({ name: name.value, url: url.value, provider: provider.value, enroll: mode.value === 'new' })
     open.value = false
     emit('added')
   }
@@ -65,10 +70,14 @@ async function add() {
       <UiFormField label="Provider" hint="Empty uses the choice of the controller.">
         <UiInput v-model="provider" aria-label="Identity provider name" />
       </UiFormField>
-      <p v-if="mode === 'new'" class="muted">
-        The identity appears after the sign-in is done.
+      <SettingsProblem v-if="problem" :problem="problem" />
+      <p class="muted">
+        Have your password and your phone ready: finish the sign-in in the browser within one minute.
       </p>
-      <p v-if="error" class="form-error">
+      <p class="muted">
+        Choose "New account" if you have never used this Tunnel, also not on another computer.
+      </p>
+      <p v-if="error" role="alert" class="form-error">
         {{ error }}
       </p>
     </form>

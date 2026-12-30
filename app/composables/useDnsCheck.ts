@@ -1,10 +1,10 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, ref, watch } from 'vue'
-import { describeDns, dnsNeedsAttention, dnsReport, dnsSummary, servicesKey } from '../dns.mjs'
+import { describeDns, dnsAlertStep, dnsNeedsAttention, dnsReport, dnsSummary, servicesKey } from '../dns.mjs'
 import { useTunnelStatus } from './useTunnelStatus'
 
 export interface DnsCheck {
-  state: 'unsupported' | 'idle' | 'ok' | 'bypassed' | 'contested' | 'not_routed'
+  state: 'unsupported' | 'idle' | 'ok' | 'bypassed' | 'contested' | 'not_routed' | 'failed'
   tunnelInterface: string | null
   bypassed: { name: string, address: string, interface: string }[]
   contestedBy: string | null
@@ -12,6 +12,8 @@ export interface DnsCheck {
   notRoutedCount: number
   checked: string[]
   helperRunning: boolean | null
+  /** Cause of the state `failed`. */
+  error?: string | null
 }
 
 /** Services arrive one after the other after a login, and the helper needs a moment. */
@@ -26,6 +28,9 @@ const busy = ref(false)
 let timer: ReturnType<typeof setTimeout> | undefined
 let lastKey: string | null = null
 let run = 0
+let lastState: string | null = null
+/** State of the last desktop notice; null after a good result. */
+let alerted: string | null = null
 
 /** Plan the next check; a newer plan replaces an older one. */
 function schedule(delay: number, confirming = false) {
@@ -38,12 +43,21 @@ async function look(confirming: boolean) {
   const result = await invoke<DnsCheck>('dns_check').catch(() => null)
   if (mine !== run)
     return
+  const step = dnsAlertStep(result?.state ?? null, lastState, alerted)
+  lastState = result?.state ?? null
   if (dnsNeedsAttention(result) && !confirming && !dnsNeedsAttention(check.value)) {
     schedule(CONFIRM_MS, true)
     return
   }
   check.value = result
-  schedule(REPEAT_MS)
+  if (result && !dnsNeedsAttention(result))
+    alerted = null
+  if (step === 'alert') {
+    alerted = lastState
+    // The backend checks again and shows the notice.
+    invoke('dns_alert').catch(() => alerted = null)
+  }
+  schedule(step === 'confirm' ? CONFIRM_MS : REPEAT_MS)
 }
 
 /** Check now and show the result as it is. */

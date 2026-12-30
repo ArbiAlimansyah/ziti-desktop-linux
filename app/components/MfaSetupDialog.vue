@@ -2,7 +2,7 @@
 import type { EnrollmentView, IdentityView } from '../composables/useTunnelStatus'
 import { computed, nextTick, ref, watch } from 'vue'
 import { useTunnelStatus } from '../composables/useTunnelStatus'
-import { groupKey } from '../health.mjs'
+import { groupKey, mfaCodeFailure } from '../health.mjs'
 
 const props = defineProps<{ identity: IdentityView, open: boolean }>()
 const emit = defineEmits<{ 'update:open': [boolean] }>()
@@ -24,7 +24,6 @@ const showKey = ref(false)
 const stored = ref(false)
 const code = ref('')
 const busy = ref(false)
-const rejected = ref(false)
 const failure = ref<string | null>(null)
 // Counts enrollment requests; a reply for an older request (dialog closed or
 // identity changed meanwhile) is dropped.
@@ -48,7 +47,7 @@ function clear() {
   showKey.value = false
   stored.value = false
   code.value = ''
-  rejected.value = false
+  failure.value = null
   step.value = 'loading'
 }
 
@@ -83,10 +82,9 @@ async function goConfirm() {
 async function confirm() {
   busy.value = true
   try {
-    const result = await mfaCode(props.identity, code.value, true)
-    rejected.value = !result.ok
-    failure.value = result.message
-    if (!rejected.value) {
+    const error = await mfaCode(props.identity, code.value, true)
+    failure.value = error && mfaCodeFailure(error, 'The code was not accepted. Check the time on your phone and try the next code.')
+    if (!error) {
       enrollment.value = null
       step.value = 'done'
     }
@@ -115,9 +113,10 @@ async function confirm() {
         Asking the Tunnel for a new key...
       </p>
 
-      <p v-else-if="step === 'failed'">
-        The Tunnel could not start the MFA setup. Check that the identity is on and logged in, then try again.
-      </p>
+      <div v-else-if="step === 'failed'">
+        <p>The Tunnel could not start the MFA setup. Check that the identity is on and logged in, then try again.</p>
+        <p>Do you use an authenticator app for this Tunnel already? Then close this dialog and enter the code of that app.</p>
+      </div>
 
       <template v-else-if="step === 'scan' && enrollment">
         <p>Scan this QR code with an authenticator app, for example Aegis, 2FAS or Google Authenticator.</p>
@@ -156,12 +155,12 @@ async function confirm() {
           maxlength="6"
           placeholder="123456"
           aria-label="MFA code"
-          :error="rejected"
+          :error="failure !== null"
           class="mfa-setup__code"
-          @input="rejected = false"
+          @input="failure = null"
         />
-        <p v-if="rejected" class="mfa-setup__error">
-          {{ failure ?? 'The code was not accepted. Check the time on your phone and try the next code.' }}
+        <p v-if="failure" class="mfa-setup__error">
+          {{ failure }}
         </p>
       </form>
 

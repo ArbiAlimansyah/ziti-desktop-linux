@@ -2,16 +2,17 @@
 import { computed, ref } from 'vue'
 import { navigateTo, useRoute, useSeoMeta } from '#imports'
 import { useTunnelStatus } from '../composables/useTunnelStatus'
-import { authText, fileName, healthBadge, mfaDueText, mfaStep, shortTime } from '../health.mjs'
+import { authText, fileName, healthBadge, healthHint, mfaDueText, mfaStep, shortTime } from '../health.mjs'
 import { filterServices } from '../identities.mjs'
 
 const route = useRoute()
-const { status, error, loginBusy, loginButton, actionError, login, setEnabled, remove } = useTunnelStatus()
+const { status, error, loginBusy, loginButton, actionError, signIn, login, setEnabled, remove } = useTunnelStatus()
 const identity = computed(() => status.value?.identities.find(i => i.identifier === route.query.id))
 const loginEnd = computed(() => {
   const end = identity.value?.loginEndsAt
   return end == null ? null : shortTime(end * 1000)
 })
+const hint = computed(() => identity.value && identity.value.identifier !== signIn.value?.identifier ? healthHint(identity.value.health) : null)
 const badge = computed(() => identity.value ? healthBadge(identity.value.health) : null)
 /** The search field shows from this many services on. */
 const SEARCH_FROM = 7
@@ -32,9 +33,7 @@ useSeoMeta({ title: () => identity.value?.name ?? 'Identity', description: 'Serv
 
 <template>
   <section class="detail">
-    <UiAlert v-if="error" tone="danger">
-      {{ error }}
-    </UiAlert>
+    <ConnectionAlert v-if="error" :error="error" />
     <UiAlert v-if="actionError" tone="danger" compact>
       {{ actionError }}
     </UiAlert>
@@ -54,7 +53,8 @@ useSeoMeta({ title: () => identity.value?.name ?? 'Identity', description: 'Serv
           <span v-if="mfaDue" class="muted identity__auth">{{ mfaDue }}</span>
         </div>
       </div>
-      <div v-if="identity" class="identity__controls">
+      <!-- Without a connection the last known state may be wrong and no command works. -->
+      <div v-if="identity && !error" class="identity__controls">
         <UiBadge v-if="badge" :tone="badge.tone" class="nowrap">
           {{ badge.label }}
         </UiBadge>
@@ -87,6 +87,10 @@ useSeoMeta({ title: () => identity.value?.name ?? 'Identity', description: 'Serv
         </button>
       </div>
     </header>
+    <SignInNotice v-if="!error" />
+    <p v-if="hint && !error" class="muted">
+      {{ hint }}
+    </p>
     <MfaCodeAlert v-if="identity" :identity="identity" @setup="mfaOpen = true" />
     <MfaSetupDialog v-if="identity" v-model:open="mfaOpen" :identity="identity" />
     <p v-if="!status && !error" class="muted">
