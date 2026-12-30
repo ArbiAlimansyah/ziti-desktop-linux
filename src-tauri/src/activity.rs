@@ -147,16 +147,48 @@ pub fn read_journal(lines: u32, max_level: u8) -> Result<Vec<JournalLine>, Strin
         .env("PATH", "/usr/bin:/bin")
         .output()
         .map_err(|e| format!("journalctl not available: {e}"))?;
-    if !output.status.success() {
+    let all = readable_lines(output.status.success(), &output.stdout, &output.stderr)?;
+    Ok(keep_up_to(all, max_level.min(7), lines as usize))
+}
+
+/// Return the lines of `journalctl`, or an error when the user may not read
+/// them. Then `journalctl` still succeeds if the user has an own journal, and
+/// only prints a hint. With lines, a text on stderr is about something else,
+/// such as a damaged file.
+fn readable_lines(success: bool, out: &[u8], err: &[u8]) -> Result<Vec<JournalLine>, String> {
+    let lines = parse_journal(&String::from_utf8_lossy(out));
+    let has_hint = !err.trim_ascii().is_empty();
+    if !success || (lines.is_empty() && has_hint) {
         return Err(
-            "journal not readable; the user needs the group systemd-journal or wheel".into(),
+            "only an administrator or a member of the group systemd-journal or adm can read the service log"
+                .into(),
         );
     }
-    Ok(keep_up_to(
-        parse_journal(&String::from_utf8_lossy(&output.stdout)),
-        max_level.min(7),
-        lines as usize,
-    ))
+    Ok(lines)
+}
+
+/// Fields of commands, replies and settings that the daemon writes into its log
+/// at the levels debug and trace.
+const SECRET_FIELDS: [&str; 7] = [
+    "JwtContent",
+    "Code",
+    "ProvisioningUrl",
+    "RecoveryCodes",
+    "Key",
+    "key",
+    // Login page with its one-time state.
+    "url",
+];
+
+/// Return true when `message` holds a secret as JSON. This keeps secrets out of
+/// a screenshot; the journal itself still has them.
+fn holds_secret(message: &str) -> bool {
+    SECRET_FIELDS.iter().any(|field| {
+        message
+            .split(&format!("\"{field}\""))
+            .skip(1)
+            .any(|rest| rest.trim_start().starts_with(':'))
+    })
 }
 
 /// Keep at most `limit` lines with a level up to `max_level`, in input order.
@@ -198,7 +230,12 @@ pub fn parse_journal(raw: &str) -> Vec<JournalLine> {
             Some(JournalLine {
                 time_ms: micros / 1000,
                 level,
-                message: plain(message),
+                // The text is dropped as a whole: a command can be cut.
+                message: if holds_secret(message) {
+                    "[message with a password, code or token left out]".into()
+                } else {
+                    plain(message)
+                },
             })
         })
         .collect()
@@ -288,6 +325,41 @@ mod tests {
         .join("\n");
         let levels: Vec<u8> = parse_journal(&raw).iter().map(|l| l.level).collect();
         assert_eq!(levels, vec![4, 3, 7, 7, 6]);
+    }
+
+    #[test]
+    fn messages_with_secrets_are_left_out() {
+        let shown = |message: &str| {
+            let line = serde_json::json!({"__REALTIME_TIMESTAMP": "1000", "MESSAGE": message});
+            parse_journal(&line.to_string()).remove(0).message
+        };
+        let prefix = "(1)[       10.000]   DEBUG ziti-edge-tunnel:ipc_cmd.c:270 on_cmd()";
+        for secret in [
+            r#"received cmd <{"Command":"SubmitMFA","Data":{"Identifier":"/ids/a.json","Code":"123456"}}"#,
+            r#"received cmd <{"Command":"AddIdentity","Data":{"IdentityFilename":"a","JwtContent":"eyJh"#,
+            r#"Events Message => {"Op":"mfa","ProvisioningUrl":"otpauth://totp/x?secret=ABC"}"#,
+            r#"Events Message => {"Op":"mfa","RecoveryCodes":["AAAAAA"]}"#,
+            r#"unable to parse '{"id": {"key" : "pem:-----BEGIN"}}' as ziti_config"#,
+            r#"resp[0,len=99] = {"Success":true,"Data":{"url":"https://idp.example.com/?state=x"}}"#,
+        ] {
+            let text = shown(&format!("{prefix} {secret}"));
+            assert_eq!(text, "[message with a password, code or token left out]");
+        }
+        // The secret is behind the part that would be shown.
+        let long = format!("{}{}", "x".repeat(MAX_TEXT_CHARS), r#""Code":"123456""#);
+        assert!(!shown(&long).starts_with('x'));
+        let harmless = "MFA Status Code : 0, \"Code\" expected";
+        assert_eq!(shown(harmless), harmless);
+    }
+
+    #[test]
+    fn a_journal_without_access_is_an_error() {
+        let line = br#"{"__REALTIME_TIMESTAMP":"1000","MESSAGE":"x"}"#;
+        let hint = b"Hint: You are currently not seeing messages from other users.\n";
+        assert!(readable_lines(true, b"-- No entries --\n", hint).is_err());
+        assert!(readable_lines(false, b"", b"").is_err());
+        assert_eq!(readable_lines(true, b"", b"\n").unwrap(), []);
+        assert_eq!(readable_lines(true, line, hint).unwrap().len(), 1);
     }
 
     #[test]
