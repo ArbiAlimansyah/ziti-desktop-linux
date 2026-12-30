@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { authText, describeHealth, describeOverlap, fileName, groupKey, healthBadge, identitiesNeedingAttention, loginAction, loginEndText, mfaCodeFailure, mfaDueText, mfaStep, neverSignedIn, overlapKey, rememberProviders, serviceSummary, shortTime } from '../app/health.mjs'
+import { authText, describeHealth, describeOverlap, fileName, groupKey, healthBadge, healthHint, identitiesNeedingAttention, loginAction, loginEndText, mayHaveMfa, mfaCodeFailure, mfaDueText, mfaStep, neverSignedIn, overlapKey, rememberProviders, serviceSummary, shortTime } from '../app/health.mjs'
 
 test('expired login is a danger warning', () => {
   assert.deepEqual(describeHealth('ext_login_expired'), { label: 'Login expired', tone: 'danger', warn: true })
@@ -151,10 +151,35 @@ test('group key splits a TOTP key into blocks of four', () => {
   assert.equal(groupKey(''), '')
 })
 
-test('a refused MFA code shows the code hint, other errors their text', () => {
-  assert.equal(mfaCodeFailure('tunnel rejected the command: invalid code'), null)
-  assert.equal(mfaCodeFailure('code must be 6 to 16 letters or digits'), null)
-  assert.equal(mfaCodeFailure('tunnel socket not reachable: No such file'), 'tunnel socket not reachable: No such file')
+test('a wrong MFA code shows only the code hint', () => {
+  assert.equal(mfaCodeFailure('tunnel rejected the command: the token provided was invalid', 'Try again.'), 'Try again.')
+  assert.equal(mfaCodeFailure('code must be 6 to 16 letters or digits', 'Try again.'), 'Try again.')
+})
+
+test('another refusal of an MFA code also shows the text of the daemon', () => {
+  assert.equal(
+    mfaCodeFailure('tunnel rejected the command: ziti controller is not available', 'Try again.'),
+    'Try again. The Tunnel reports: ziti controller is not available',
+  )
+})
+
+test('an MFA code that was never checked shows only the error', () => {
+  assert.equal(mfaCodeFailure('tunnel socket not reachable: No such file', 'Try again.'), 'tunnel socket not reachable: No such file')
+})
+
+test('an identity that reports no MFA may still have it on a new computer', () => {
+  assert.equal(mayHaveMfa(withMfa({ needed: true })), true)
+  // The daemon says for sure that an enrollment is missing.
+  assert.equal(mayHaveMfa({ ...withMfa({ needed: true }), auth: { state: 'partial', needs: 'totp_enroll' } }), false)
+  assert.equal(mayHaveMfa(withMfa({ enabled: true, needed: true })), false)
+  assert.equal(mayHaveMfa(noMfa), false)
+})
+
+test('an unreachable controller is a warning with a next step', () => {
+  assert.equal(describeHealth('unreachable').warn, true)
+  assert.match(healthHint('unreachable'), /internet connection.*IT support/)
+  assert.match(healthHint('ext_login_expired'), /within one minute/)
+  assert.equal(healthHint('ok'), null)
 })
 
 test('short time shows only the time for today and the date otherwise', () => {

@@ -5,12 +5,14 @@ import { controllerOfToken, nameFromTokenFile, validIdentityName } from '../iden
 
 const emit = defineEmits<{ added: [] }>()
 
+/** Also opened by the button of the empty start page. */
+const urlOpen = defineModel<boolean>('urlOpen', { default: false })
+
 const newName = ref('')
 const jwt = ref('')
 const tokenFile = ref('')
 const addError = ref<string | null>(null)
 const adding = ref(false)
-const urlOpen = ref(false)
 const controller = computed(() => jwt.value ? controllerOfToken(jwt.value) : null)
 
 async function pickToken(event: Event) {

@@ -1,31 +1,40 @@
 <script setup lang="ts">
 import type { IdentityView } from '../composables/useTunnelStatus'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useTunnelStatus } from '../composables/useTunnelStatus'
-import { mfaStep } from '../health.mjs'
+import { mayHaveMfa, mfaCodeFailure, mfaStep } from '../health.mjs'
 
 const props = defineProps<{ identity: IdentityView }>()
 const emit = defineEmits<{ setup: [] }>()
 const { mfaCode } = useTunnelStatus()
 
-const step = computed(() => mfaStep(props.identity))
+/** The user has an authenticator already, so the code is asked instead of a setup. */
+const haveCode = ref(false)
+const choice = computed(() => mayHaveMfa(props.identity))
+const step = computed(() => choice.value && haveCode.value ? 'code' : mfaStep(props.identity))
+const codeInput = ref<{ $el?: HTMLElement } | null>(null)
 const code = ref('')
 const busy = ref(false)
-const failed = ref(false)
 const failure = ref<string | null>(null)
 
 watch(() => props.identity.identifier, () => {
   code.value = ''
-  failed.value = false
+  failure.value = null
+  haveCode.value = false
 })
+
+async function enterCode() {
+  haveCode.value = true
+  await nextTick()
+  codeInput.value?.$el?.focus()
+}
 
 async function sendCode() {
   busy.value = true
   try {
-    const result = await mfaCode(props.identity, code.value, false)
-    failed.value = !result.ok
-    failure.value = result.message
-    if (!failed.value)
+    const error = await mfaCode(props.identity, code.value, false)
+    failure.value = error && mfaCodeFailure(error, 'The code was not accepted. Wait for the next code and try again.')
+    if (!error)
       code.value = ''
   }
   finally {
@@ -39,11 +48,19 @@ async function sendCode() {
     <div class="mfa-alert__row">
       <div>
         <strong>MFA setup needed</strong>
-        <p>This identity needs an authenticator app before its services connect.</p>
+        <p>This identity needs a code from an authenticator app before its services connect.</p>
+        <p v-if="choice">
+          Did you set this up before, also on another computer? Then use the code from that app.
+        </p>
       </div>
-      <UiButton size="sm" @click="emit('setup')">
-        Set up MFA
-      </UiButton>
+      <div class="mfa-alert__form">
+        <UiButton size="sm" @click="emit('setup')">
+          Set up MFA
+        </UiButton>
+        <UiButton v-if="choice" size="sm" variant="soft" @click="enterCode">
+          I already have a code
+        </UiButton>
+      </div>
     </div>
   </UiAlert>
 
@@ -55,6 +72,7 @@ async function sendCode() {
       </div>
       <div class="mfa-alert__form">
         <UiInput
+          ref="codeInput"
           v-model="code"
           size="sm"
           inputmode="numeric"
@@ -62,17 +80,20 @@ async function sendCode() {
           maxlength="16"
           placeholder="123456"
           aria-label="MFA code"
-          :error="failed"
+          :error="failure !== null"
           class="mfa-alert__code"
-          @input="failed = false"
+          @input="failure = null"
         />
         <UiButton size="sm" type="submit" :loading="busy" :disabled="code.trim().length < 6">
           Send
         </UiButton>
+        <UiButton v-if="choice" size="sm" variant="ghost" :disabled="busy" @click="haveCode = false">
+          Back
+        </UiButton>
       </div>
     </form>
-    <p v-if="failed" class="mfa-alert__error">
-      {{ failure ?? 'The code was not accepted. Wait for the next code and try again.' }}
+    <p v-if="failure" class="mfa-alert__error">
+      {{ failure }}
     </p>
   </UiAlert>
 </template>

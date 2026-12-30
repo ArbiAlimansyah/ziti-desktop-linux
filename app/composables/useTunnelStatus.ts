@@ -1,8 +1,9 @@
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { loginAction, mfaCodeFailure, rememberProviders } from '../health.mjs'
+import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { loginAction, rememberProviders } from '../health.mjs'
+import { SIGN_IN_LIMIT_MS, signInDone } from '../signin.mjs'
 
 export interface AddressView { text: string, link: string | null }
 export interface ServiceView {
@@ -61,8 +62,22 @@ export interface StatusView {
   overlapCheckIncomplete: string[]
 }
 
+/** Form of "Add by URL" and of the start card. `enroll` registers a new account. */
+export interface UrlRequest { name: string, url: string, provider: string, enroll: boolean }
+/** A sign-in that is open in the browser, or that ran out of time (`late`). */
+export interface SignIn {
+  identifier: string
+  name: string
+  enroll: boolean
+  late: boolean
+  /** Null after "Login again" of an identity that is already listed. */
+  request: UrlRequest | null
+}
+
 /** Status poll interval; daemon events trigger extra refreshes in between. */
 const POLL_MS = 15_000
+/** Next try after a failed read, so the page recovers soon after the daemon starts. */
+const RETRY_MS = 5_000
 
 // One state for all pages, so a page change keeps the last status and the
 // pause state, and only one poll timer and one set of listeners run.
@@ -73,6 +88,9 @@ const pauseBusy = ref(false)
 /** Identifiers whose login start runs; each login keeps its own entry. */
 const loginBusy = ref(new Set<string>())
 const actionError = ref<string | null>(null)
+/** The backend allows one open sign-in at a time, so one entry is enough. */
+const signIn = shallowRef<SignIn | null>(null)
+let signInTimer: ReturnType<typeof setTimeout> | undefined
 // Last external login provider per identity; kept across app starts because
 // the daemon clears the provider list once a login succeeds.
 const PROVIDERS_KEY = 'ziti-desktop.login-providers'
@@ -97,6 +115,7 @@ function followUp() {
 
 let users = 0
 let timer: ReturnType<typeof setInterval> | undefined
+let retry: ReturnType<typeof setTimeout> | undefined
 let unlisteners: Promise<UnlistenFn[]> | undefined
 
 // Counts status requests; only the reply of the newest one is shown.
@@ -110,6 +129,8 @@ async function refresh() {
       return
     status.value = reply
     error.value = null
+    if (signIn.value && signInDone(signIn.value, reply.identities))
+      dismissSignIn()
     const next = rememberProviders(knownProviders.value, status.value.identities)
     if (JSON.stringify(next) !== JSON.stringify(knownProviders.value)) {
       knownProviders.value = next
@@ -117,8 +138,59 @@ async function refresh() {
     }
   }
   catch (e) {
-    if (mine === statusRequest)
-      error.value = String(e)
+    if (mine !== statusRequest)
+      return
+    error.value = String(e)
+    clearTimeout(retry)
+    if (users > 0)
+      retry = setTimeout(() => void refresh(), RETRY_MS)
+  }
+}
+
+/** Remember an open sign-in; it counts as failed when it is not done after the limit of the daemon. */
+function watchSignIn(started: Omit<SignIn, 'late'>) {
+  dismissSignIn()
+  const open = { ...started, late: false }
+  signIn.value = open
+  signInTimer = setTimeout(async () => {
+    await refresh()
+    if (signIn.value === open)
+      signIn.value = { ...open, late: true }
+  }, SIGN_IN_LIMIT_MS)
+}
+
+function dismissSignIn() {
+  clearTimeout(signInTimer)
+  signIn.value = null
+}
+
+/** Add an identity by controller URL; its sign-in page opens in the browser. Throws the refusal. */
+async function addByUrl(request: UrlRequest) {
+  try {
+    const identifier = await invoke<string>('add_identity_url', { ...request })
+    watchSignIn({ identifier, name: request.name, enroll: request.enroll, request })
+  }
+  finally {
+    void refresh()
+  }
+}
+
+/** Start the timed out sign-in again; a listed identity uses its login button. */
+async function retrySignIn() {
+  const last = signIn.value
+  if (!last)
+    return
+  const identity = status.value?.identities.find(i => i.identifier === last.identifier)
+  if (identity)
+    return login(identity)
+  if (!last.request)
+    return dismissSignIn()
+  actionError.value = null
+  try {
+    await addByUrl(last.request)
+  }
+  catch (e) {
+    actionError.value = String(e)
   }
 }
 
@@ -145,8 +217,12 @@ async function login(identity: IdentityView) {
   if (!action || loginBusy.value.has(identity.identifier))
     return
   loginBusy.value.add(identity.identifier)
+  // A refresh of a running login needs no notice: the identity stays connected.
+  const expired = identity.health === 'ext_login_expired'
   try {
     if (await run('external_login', { identifier: identity.identifier, provider: action.provider })) {
+      if (expired)
+        watchSignIn({ identifier: identity.identifier, name: identity.name, enroll: false, request: null })
       await refresh()
       followUp()
     }
@@ -170,18 +246,18 @@ async function mfaEnroll(identity: IdentityView) {
 
 /**
  * Confirm the enrollment (`verify`) or send a code for a login or posture
- * check. `message` is null when the code itself was refused.
+ * check. Resolves to null on success, else to the error text of the backend.
  */
-async function mfaCode(identity: IdentityView, code: string, verify: boolean): Promise<{ ok: boolean, message: string | null }> {
+async function mfaCode(identity: IdentityView, code: string, verify: boolean): Promise<string | null> {
   try {
     await invoke('mfa_code', { identifier: identity.identifier, code, verify })
   }
   catch (e) {
-    return { ok: false, message: mfaCodeFailure(e) }
+    return String(e)
   }
   await refresh()
   followUp()
-  return { ok: true, message: null }
+  return null
 }
 
 async function togglePause() {
@@ -201,8 +277,11 @@ async function setEnabled(identity: IdentityView, on: boolean) {
 }
 
 /** Remove an identity; resolves to false when the daemon refused. */
-function remove(identity: IdentityView) {
-  return run('remove_identity', { identifier: identity.identifier })
+async function remove(identity: IdentityView) {
+  const removed = await run('remove_identity', { identifier: identity.identifier })
+  if (removed && signIn.value?.identifier === identity.identifier)
+    dismissSignIn()
+  return removed
 }
 
 function start() {
@@ -221,6 +300,7 @@ function start() {
 
 function stop() {
   clearInterval(timer)
+  clearTimeout(retry)
   void unlisteners?.then(list => list.forEach(u => u()))
 }
 
@@ -238,5 +318,5 @@ export function useTunnelStatus() {
     if (--users === 0)
       stop()
   })
-  return { status, error, paused, pauseBusy, loginBusy, actionError, refresh, login, loginButton, mfaEnroll, mfaCode, togglePause, setEnabled, remove }
+  return { status, error, paused, pauseBusy, loginBusy, actionError, signIn, addByUrl, retrySignIn, dismissSignIn, refresh, login, loginButton, mfaEnroll, mfaCode, togglePause, setEnabled, remove }
 }
