@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stops the helper before its program goes away; the stop undoes its changes.
+# An upgrade restarts it in postinst instead.
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop ziti-desktop-helper.service >/dev/null || true
+fi

@@ -1,0 +1,40 @@
+#!/bin/sh
+# Starts the helper service and, once per installation, the tunnel itself, so
+# the user only has to sign in.
+set -e
+
+HELPER=ziti-desktop-helper.service
+TUNNEL=ziti-edge-tunnel.service
+# Marks that this installation has set up the tunnel. An administrator who
+# switches it off afterwards keeps that choice through upgrades.
+STAMP=/var/lib/ziti-desktop/tunnel-set-up
+
+case "$1" in
+configure | abort-upgrade | abort-deconfigure | abort-remove) ;;
+*) exit 0 ;;
+esac
+
+deb-systemd-helper unmask "$HELPER" >/dev/null || true
+# Keeps the choice of an administrator who switched the helper off.
+if deb-systemd-helper --quiet was-enabled "$HELPER"; then
+    deb-systemd-helper enable "$HELPER" >/dev/null || true
+else
+    deb-systemd-helper update-state "$HELPER" >/dev/null || true
+fi
+
+# The package ziti-edge-tunnel does not start its service.
+set_up_tunnel=no
+if [ "$1" = configure ] && [ ! -e "$STAMP" ]; then
+    set_up_tunnel=yes
+    systemctl enable "$TUNNEL" >/dev/null 2>&1 || true
+    mkdir -p "${STAMP%/*}"
+    : >"$STAMP"
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+    if [ "$set_up_tunnel" = yes ]; then
+        deb-systemd-invoke start "$TUNNEL" >/dev/null || true
+    fi
+    deb-systemd-invoke restart "$HELPER" >/dev/null || true
+fi

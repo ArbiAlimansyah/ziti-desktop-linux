@@ -1,0 +1,93 @@
+# ziti-desktop
+
+Desktop app for the [OpenZiti](https://openziti.io) tunnel daemon `ziti-edge-tunnel` on Linux.
+
+The app does not carry traffic. It connects to the command socket of a running `ziti-edge-tunnel` service and shows its state. It can:
+
+- add and remove identities, from a token file or by controller URL with an identity provider,
+- list the services of each identity and check their health,
+- sign in identities that use an external identity provider,
+- pause the tunnel,
+- warn when names of the services are resolved outside of the tunnel,
+- show tunnel events and the service log,
+- send desktop notifications for sign-in prompts and service changes.
+
+Linux on x86_64 and arm64 is supported. Windows support is in testing: the app talks to the daemon over named pipes, but there is no signed installer yet. macOS is not supported yet.
+
+## Install
+
+The app needs `ziti-edge-tunnel` 1.22.1 or newer. The packages of this repository do not contain it. Add the OpenZiti package repository as described in the [OpenZiti Linux tunneler documentation](https://openziti.io/docs/reference/tunnelers/linux/). Then download the package for your system from the [releases](https://github.com/ArbiAlimansyah/ziti-desktop-linux/releases) and install it.
+
+### Debian and Ubuntu
+
+```sh
+sudo apt install ./ziti-desktop_*_amd64.deb
+```
+
+This also installs and starts `ziti-edge-tunnel`. Nothing else needs to be set up: open the app and sign in. Ubuntu 22.04, 24.04 and 26.04 are tested.
+
+The package contains the system service `ziti-desktop-helper`. It runs as the user `ziti`, not as root, and does two things:
+
+- **It routes the names of your services to the tunnel.** `ziti-edge-tunnel` registers its DNS server with systemd-resolved, but without the names it is responsible for. The system then also asks the DNS server of the network. If that one answers with an IPv6 address, programs prefer it and connect around the tunnel. This happens with public names, and on phone hotspots with NAT64 for every name. The helper sets the names as routing domains of the tunnel interface and keeps them up to date. When the tunnel stops, all names use the network again. Names without a service keep going to the DNS server that is responsible for them, also with another VPN. A server that must be asked with encryption (`DNSOverTLS=yes`) is not asked for names below a service name, such as `www.app.example.com` for a service `app.example.com`; these are refused. See [ziti-tunnel-sdk-c#798](https://github.com/openziti/ziti-tunnel-sdk-c/issues/798).
+- **It gives the users of local desktop sessions access to the tunnel**, so nobody has to join the group `ziti`. The access ends with the session. On a computer where local users must not control the tunnel, switch the service off with `sudo systemctl disable --now ziti-desktop-helper`.
+
+`ziti-desktop-helper --check` prints the state of the name resolution for the support. It changes nothing.
+
+### Fedora and RHEL
+
+```sh
+sudo dnf install ./ziti-desktop-*.x86_64.rpm
+sudo systemctl enable --now ziti-edge-tunnel
+sudo usermod --append --groups ziti "$USER"      # then log out and in again
+```
+
+The `.rpm` and the `.AppImage` do not start the helper service. The app still warns when names bypass the tunnel. The `.AppImage` runs without installation and declares no dependencies.
+
+### Settings for all users
+
+With `/etc/ziti-desktop/enrollment.json` the start page shows a sign-in button, and nobody has to type an address:
+
+```json
+{ "controllerUrl": "https://controller.example.com", "provider": "idp" }
+```
+
+A user can have an own file in the app config directory (`~/.config/tech.chronolite.zitidesktop/`), which is used instead. `name` sets the name of the identity on this computer; the default is the account name.
+
+The app shows the daemon version under Settings. It warns on the start page when the daemon is older than 1.22.1.
+
+## Build from source
+
+Requirements:
+
+- Node.js 24 (see `.nvmrc`) and pnpm 10 (see `packageManager` in `package.json`)
+- Rust stable
+- The Tauri system libraries, see the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). The tray icon also needs `libayatana-appindicator3-dev` (Debian, Ubuntu) or `libayatana-appindicator-gtk3-devel` (Fedora).
+
+```sh
+pnpm install --frozen-lockfile
+pnpm check                          # lint, typecheck, frontend tests
+(cd src-tauri && cargo test)        # Rust tests
+scripts/dns-test/run.sh <file.deb>  # installed package in an Ubuntu container
+pnpm tauri:dev                      # run against the local daemon
+pnpm tauri build --bundles rpm      # or deb, appimage
+```
+
+The packages are written to `src-tauri/target/release/bundle/`.
+
+## Repository layout
+
+| Path | Content |
+|---|---|
+| `app/` | Nuxt 4 frontend |
+| `src-tauri/` | Tauri 2 backend in Rust: daemon socket client, tray, settings |
+| `tests/` | Frontend tests |
+| `src-tauri/helper/`, `src-tauri/packaging/` | System service of the `.deb` package |
+| `scripts/` | End-to-end, package install and DNS tests |
+
+## Contributing and security
+
+See `CONTRIBUTING.md`. Report security problems as described in `SECURITY.md`.
+
+## License
+
+Apache-2.0, see `LICENSE`.

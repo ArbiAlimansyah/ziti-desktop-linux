@@ -1,0 +1,28 @@
+# Ubuntu with systemd as PID 1, systemd-resolved, polkit, the libraries of the
+# app and the package repository of ziti-edge-tunnel.
+ARG UBUNTU=24.04
+FROM docker.io/library/ubuntu:${UBUNTU}
+# A mirror close by makes the build faster; apt checks its signatures as usual.
+ARG MIRROR=
+ENV DEBIAN_FRONTEND=noninteractive
+RUN if [ -n "$MIRROR" ]; then \
+      sed -i -E "s#http://(archive|security)\.ubuntu\.com/ubuntu/?#$MIRROR#g" \
+        $(ls /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null); \
+    fi \
+ && apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends \
+      systemd systemd-sysv dbus libpam-systemd ca-certificates curl gpg iproute2 procps acl openssl python3 util-linux >/dev/null \
+ && (apt-get install -y -qq --no-install-recommends systemd-resolved >/dev/null 2>&1 || true) \
+ && (apt-get install -y -qq --no-install-recommends polkitd >/dev/null 2>&1 || apt-get install -y -qq --no-install-recommends policykit-1 >/dev/null)
+RUN curl -sSLf https://get.openziti.io/tun/package-repos.gpg | gpg --dearmor --output /usr/share/keyrings/openziti.gpg \
+ && echo "deb [signed-by=/usr/share/keyrings/openziti.gpg] https://packages.openziti.org/zitipax-openziti-deb-stable jammy main" >/etc/apt/sources.list.d/openziti.list \
+ && apt-get update -qq \
+ && apt-get install -y -qq --download-only ziti-edge-tunnel >/dev/null
+RUN apt-get install -y -qq --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 xvfb >/dev/null
+# The network of the test has no way to the package servers, so the tunneler
+# waits here. The base image empties the usual cache after each apt call.
+RUN mkdir -p /opt/debs/partial \
+ && apt-get install -y -qq --download-only -o Dir::Cache::archives=/opt/debs ziti-edge-tunnel >/dev/null
+RUN systemctl enable systemd-resolved >/dev/null 2>&1; systemctl mask systemd-networkd-wait-online.service >/dev/null 2>&1; true
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

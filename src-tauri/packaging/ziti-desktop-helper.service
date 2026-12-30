@@ -1,0 +1,51 @@
+[Unit]
+Description=OpenZiti name routing and desktop access for ziti-edge-tunnel
+Documentation=https://github.com/ArbiAlimansyah/ziti-desktop-linux
+After=dbus.service systemd-resolved.service systemd-logind.service ziti-edge-tunnel.service
+
+[Service]
+ExecStart=/usr/bin/ziti-desktop-helper
+# Undo the changes on every stop, also after a crash.
+ExecStopPost=/usr/bin/ziti-desktop-helper --clear
+Restart=always
+RestartSec=5
+
+# The account of the tunnel, not root. systemd-resolved lets it set domains
+# through CAP_NET_ADMIN (before systemd 257) or the polkit rule of the
+# ziti-edge-tunnel package (from systemd 257 on).
+User=ziti
+Group=ziti
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+RuntimeDirectory=ziti-desktop-helper
+RuntimeDirectoryMode=0700
+# Holds the list of domains, which a new process needs after a crash.
+RuntimeDirectoryPreserve=restart
+UMask=0077
+
+# Local sockets, DNS queries for names without a service, and no view of the
+# identity keys.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/opt/openziti/etc/identities -/var/lib/ziti
+ProtectSystem=strict
+# The tunnel keeps its sockets in /tmp/.ziti.
+ReadWritePaths=/tmp
+ProtectHome=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

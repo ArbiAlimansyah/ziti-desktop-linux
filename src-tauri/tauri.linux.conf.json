@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "features": ["linux-helper"]
+  },
+  "bundle": {
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/lib/systemd/system/ziti-desktop-helper.service": "packaging/ziti-desktop-helper.service"
+        },
+        "postInstallScript": "packaging/postinst",
+        "preRemoveScript": "packaging/prerm",
+        "postRemoveScript": "packaging/postrm"
+      }
+    }
+  }
+}
