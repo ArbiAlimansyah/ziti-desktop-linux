@@ -23,8 +23,10 @@ RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=restart
 UMask=0077
 
-# Local sockets, DNS queries for names without a service, and no view of the
-# identity keys.
+# Local sockets and DNS queries for names without a service. The hidden paths
+# stop a wrong path only, they do not keep the identity keys from a taken-over
+# helper: it runs as the user of the tunnel and could still reach them through
+# /proc/<pid of the tunnel>/root.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 InaccessiblePaths=-/opt/openziti/etc/identities -/var/lib/ziti
 ProtectSystem=strict

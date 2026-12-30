@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Ziti Desktop
+Comment=Desktop client for the OpenZiti tunnel
+Exec=/usr/bin/ziti-desktop --hidden
+TryExec=/usr/bin/ziti-desktop
+Icon=ziti-desktop
+StartupNotify=false
+Terminal=false
