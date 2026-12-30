@@ -4,7 +4,7 @@
 //! - it routes the names of the services, and only those, to the DNS server of
 //!   the tunnel, see `dns`,
 //! - it gives the users of local desktop sessions access to the sockets of the
-//!   tunnel, see `socket_access`.
+//!   tunnel, see `socket_access`. The administrator can switch this off.
 //!
 //! `--clear` undoes both; systemd calls it when the service stops. `--check`
 //! prints the DNS check of the app for the support; it changes nothing.
@@ -40,15 +40,15 @@ mod linux {
 
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
     use serde::{Deserialize, Serialize};
-    use zbus::blocking::Connection;
+    use zbus::blocking::{connection::Builder, Connection};
 
-    use ziti_desktop_core::dns::check::DnsState;
+    use ziti_desktop_core::dns::check::{rival, DnsState};
     use ziti_desktop_core::dns::forward::{Forwarder, Route};
     use ziti_desktop_core::dns::names::{plan, wanted, Domain, Wanted};
-    use ziti_desktop_core::dns::resolved::Resolved;
+    use ziti_desktop_core::dns::resolved::{link_name, Resolved};
     use ziti_desktop_core::ipc::client::{connect_events, Client, Request, DEFAULT_COMMAND_SOCKET};
     use ziti_desktop_core::ipc::events::{changes_view, read_events, DEFAULT_EVENT_SOCKET};
-    use ziti_desktop_core::socket_access::{desktop_users, grant};
+    use ziti_desktop_core::socket_access::{desktop_users, grant, is_switched_on, FILE_NAME};
 
     /// Longest gap between two looks at the interface and the sessions.
     const TICK: Duration = Duration::from_secs(3);
@@ -64,6 +64,11 @@ mod linux {
     /// systemd starts the service again with a new bus connection after this
     /// many broken calls in a row.
     const MAX_FAILURES: u32 = 20;
+    /// Longest wait for systemd-logind. The names have to be routed in the same
+    /// loop, so it is short.
+    const LOGIND_TIMEOUT: Duration = Duration::from_secs(3);
+    /// Directory of the settings for all users.
+    const SETTINGS_DIR: &str = "/etc/ziti-desktop";
     /// systemd-resolved writes files here after each change of the domains or
     /// servers of an interface.
     const RESOLVED_DIR: &str = "/run/systemd/resolve";
@@ -89,10 +94,30 @@ mod linux {
 
     /// The domains set by this service, kept for `--clear` and for a new process
     /// after a crash. Without it they would count as domains of someone else.
-    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     struct Record {
         link: i32,
         domains: Vec<String>,
+        /// The default route as this service set it; `None` when it never did,
+        /// so systemd-resolved decides.
+        #[serde(default)]
+        default_route: Option<bool>,
+    }
+
+    /// Return the default route that has to be set for the tunnel interface.
+    ///
+    /// Routing domains take the default route away. `needed` tells that names
+    /// without a domain must still reach the tunnel. `last` is the value set
+    /// before; it has to be taken back when it is not needed any more, else all
+    /// other names go to the tunnel as well. Without routing domains the
+    /// interface has to be a default route, as systemd-resolved sets it by
+    /// itself: a value of `false` would stay and hide every name.
+    fn default_route(last: Option<bool>, needed: bool, has_domains: bool) -> Option<bool> {
+        let target = needed || !has_domains;
+        match last {
+            None => (needed && has_domains).then_some(true),
+            Some(last) => (last != target).then_some(target),
+        }
     }
 
     fn record_path() -> PathBuf {
@@ -137,7 +162,9 @@ mod linux {
         next_status: Instant,
         next_look: Instant,
         routing: Log,
+        contest: Log,
         access: Log,
+        settings: Log,
         status: Log,
     }
 
@@ -149,7 +176,7 @@ mod linux {
                 .ok();
             Ok(Self {
                 resolved: Resolved::connect()?,
-                bus: Connection::system()?,
+                bus: Builder::system()?.method_timeout(LOGIND_TIMEOUT).build()?,
                 client: Client::new(DEFAULT_COMMAND_SOCKET),
                 forwarder,
                 record: load().unwrap_or_default(),
@@ -161,7 +188,9 @@ mod linux {
                 next_status: now,
                 next_look: now,
                 routing: Log::default(),
+                contest: Log::default(),
                 access: Log::default(),
+                settings: Log::default(),
                 status: Log::default(),
             })
         }
@@ -198,76 +227,127 @@ mod linux {
                 self.routing.say("systemd-resolved does not run".into());
                 return Ok(());
             }
-            let link = match self.server {
-                Some(server) => self.resolved.link_of(server)?,
-                None => None,
+            let Some(server) = self.server else {
+                return Ok(());
             };
-            let Some(link) = link else {
+            let Some(link) = self.resolved.link_of(server)? else {
+                self.routing
+                    .say(format!("no tunnel interface has the DNS server {server}"));
                 return Ok(());
             };
             if self.record.link != link {
                 // A restarted tunnel has a new interface without our domains.
                 self.record = Record {
                     link,
-                    domains: Vec::new(),
+                    ..Record::default()
                 };
                 self.upstream = None;
             }
             let domains = self.wanted.domains();
-            let present = domains_of(&self.resolved, link)?;
+            let all = self.resolved.domains()?;
+            let present = domains_of(&all, link);
             let target = plan(&present, &self.record.domains, &domains);
             // Before the domains, so names below them are never refused.
-            self.pass_other_names_on(link)?;
+            self.pass_other_names_on(link, server)?;
+            self.keep_default_route(link, &present, target.as_deref())?;
             let Some(target) = target else {
+                self.report_rival(link, &all);
                 return Ok(());
             };
             // Written first, so a stop in between still cleans up.
             let mut set = self.record.domains.clone();
             set.extend(domains.iter().cloned());
-            save(&Record { link, domains: set });
-            let has_own_server = self.upstream == Some(Upstream::Administrator);
-            if !self.wanted.left_out.is_empty() || has_own_server {
-                // Routing domains take the default route away. Names without a
-                // domain would then never reach the tunnel, or the server that
-                // an administrator gave it.
-                self.resolved.set_default_route(link)?;
-            }
+            save(&Record {
+                domains: set,
+                ..self.record.clone()
+            });
             self.resolved.set_domains(link, &target)?;
-            let changed = self.record.domains != domains;
             self.record.domains = domains;
             save(&self.record);
             // Programs would keep the old answers for up to a minute.
             let _ = self.resolved.flush();
-            if changed {
-                let (routed, left_out) = (self.record.domains.len(), self.wanted.left_out.len());
-                self.routing.say(match left_out {
-                    0 => format!("{routed} names go to the tunnel"),
-                    n => format!(
+            let (routed, left_out) = (self.record.domains.len(), self.wanted.left_out.len());
+            self.routing.say(match left_out {
+                0 => format!("{routed} names go to the tunnel"),
+                n => {
+                    format!(
                         "{routed} names go to the tunnel, {n} are above the limit of the system"
-                    ),
-                });
-            }
+                    )
+                }
+            });
             Ok(())
         }
 
+        /// Make the tunnel a default route only while names without a domain
+        /// must reach it, or the server that an administrator gave it.
+        fn keep_default_route(
+            &mut self,
+            link: i32,
+            present: &[Domain],
+            target: Option<&[Domain]>,
+        ) -> zbus::Result<()> {
+            let has_domains = target
+                .unwrap_or(present)
+                .iter()
+                .any(|(name, route_only)| *route_only && name != ".");
+            let needed =
+                !self.wanted.left_out.is_empty() || self.upstream == Some(Upstream::Administrator);
+            if self.upstream.is_none() && !needed {
+                return Ok(()); // the server of the tunnel is not known now
+            }
+            // Together with the domains the system can have lost this as well.
+            let last = self
+                .record
+                .default_route
+                .filter(|_| !needed || target.is_none());
+            let Some(on) = default_route(last, needed, has_domains) else {
+                return Ok(());
+            };
+            // Written first, so a stop in between still cleans up.
+            save(&Record {
+                default_route: Some(on),
+                ..self.record.clone()
+            });
+            self.resolved.set_default_route(link, on)?;
+            self.record.default_route = Some(on);
+            Ok(())
+        }
+
+        /// Tell in the log when the DNS server of another interface can answer
+        /// for names of the services, for example because a network announces
+        /// one of them as its search domain. The domains of others are not
+        /// touched: an office network or another VPN can have good reasons.
+        fn report_rival(&mut self, link: i32, domains: &[(i32, Domain)]) {
+            match rival(link, domains, &self.wanted) {
+                Some(other) => self.contest.say(format!(
+                    "{} claims names of the services too, its DNS server can answer for them",
+                    link_name(other)
+                )),
+                None if self.contest.0.is_empty() => {}
+                None => self
+                    .contest
+                    .say("no other interface claims names of the services any more".into()),
+            }
+        }
+
         /// Give the tunnel a server for the names it does not know.
-        fn pass_other_names_on(&mut self, link: i32) -> zbus::Result<()> {
+        fn pass_other_names_on(&mut self, link: i32, server: IpAddr) -> zbus::Result<()> {
             let Some(forwarder) = &self.forwarder else {
                 return Ok(());
             };
             if self.upstream.is_none() {
-                self.upstream = Some(if has_own_upstream(&self.client) {
-                    Upstream::Administrator
-                } else {
-                    Upstream::Forwarder(None)
-                });
-                self.routes = self.resolved.other_routes(link, forwarder.port)?;
+                self.upstream = match has_own_upstream(&self.client) {
+                    Some(true) => Some(Upstream::Administrator),
+                    Some(false) => Some(Upstream::Forwarder(None)),
+                    None => return Ok(()), // the tunnel does not answer now
+                };
+                self.routes = self.resolved.other_routes(link, server, forwarder.port)?;
             }
             if self.upstream == Some(Upstream::Administrator) {
                 return Ok(());
             }
             if Instant::now() >= self.next_look {
-                self.routes = self.resolved.other_routes(link, forwarder.port)?;
+                self.routes = self.resolved.other_routes(link, server, forwarder.port)?;
             }
             forwarder.update(&self.wanted, &self.routes);
             let has_server = self.routes.iter().any(|r| !r.servers.is_empty());
@@ -281,10 +361,41 @@ mod linux {
             Ok(())
         }
 
+        /// Return false when the administrator switched the access to the
+        /// sockets off. Read each time, so a change needs no restart.
+        fn shares_sockets(&mut self) -> bool {
+            let file = Path::new(SETTINGS_DIR).join(FILE_NAME);
+            match is_switched_on(&file) {
+                Ok(true) => {
+                    self.settings.0.clear();
+                    true
+                }
+                Ok(false) => {
+                    self.settings.say(format!(
+                        "socket access is switched off in {}",
+                        file.display()
+                    ));
+                    false
+                }
+                Err(e) => {
+                    self.settings.say(format!(
+                        "{} is not used, socket access stays on: {e}",
+                        file.display()
+                    ));
+                    true
+                }
+            }
+        }
+
         /// Give the users of the desktop sessions access to the sockets.
         fn share_sockets(&mut self) {
-            let result = desktop_users(&self.bus)
-                .map_err(|e| e.to_string())
+            let users = if self.shares_sockets() {
+                desktop_users(&self.bus)
+            } else {
+                Ok(BTreeSet::new())
+            };
+            let result = users
+                .map_err(|e| format!("systemd-logind: {e}"))
                 .and_then(|users| {
                     grant(socket_dir(), &users)
                         .map(|changed| changed.then_some(users.len()))
@@ -322,25 +433,22 @@ mod linux {
         }
     }
 
-    /// Return true when the tunnel was started with `--dns-upstream`.
-    fn has_own_upstream(client: &Client) -> bool {
-        client
-            .daemon_pid()
-            .ok()
-            .and_then(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
-            .is_some_and(|line| {
-                line.split(|b| *b == 0)
-                    .any(|arg| arg.starts_with(b"-u") || arg.starts_with(b"--dns-upstream"))
-            })
+    /// Return true when the tunnel was started with `--dns-upstream`, and
+    /// `None` when it does not run.
+    fn has_own_upstream(client: &Client) -> Option<bool> {
+        let pid = client.daemon_pid().ok()?;
+        let line = std::fs::read(format!("/proc/{pid}/cmdline"));
+        Some(line.is_ok_and(|line| {
+            line.split(|b| *b == 0)
+                .any(|arg| arg.starts_with(b"-u") || arg.starts_with(b"--dns-upstream"))
+        }))
     }
 
-    fn domains_of(resolved: &Resolved, link: i32) -> zbus::Result<Vec<Domain>> {
-        Ok(resolved
-            .domains()?
-            .into_iter()
+    fn domains_of(all: &[(i32, Domain)], link: i32) -> Vec<Domain> {
+        all.iter()
             .filter(|(l, _)| *l == link)
-            .map(|(_, domain)| domain)
-            .collect())
+            .map(|(_, domain)| domain.clone())
+            .collect()
     }
 
     fn load() -> Option<Record> {
@@ -463,6 +571,9 @@ mod linux {
 
     pub fn clear() -> ExitCode {
         let _ = grant(socket_dir(), &BTreeSet::new());
+        // Independent of the record: domains of others can cover all names, and
+        // then there is a server but nothing to note.
+        reset_upstream();
         let Some(record) = load() else {
             return ExitCode::SUCCESS;
         };
@@ -471,7 +582,11 @@ mod linux {
             if !resolved.is_running()? {
                 return Ok(());
             }
-            let present = domains_of(&resolved, record.link)?;
+            if record.default_route == Some(false) {
+                // Without the domains the tunnel would get no query any more.
+                resolved.set_default_route(record.link, true)?;
+            }
+            let present = domains_of(&resolved.domains()?, record.link);
             if let Some(target) = plan(&present, &record.domains, &[]) {
                 resolved.set_domains(record.link, &target)?;
                 let _ = resolved.flush();
@@ -479,15 +594,68 @@ mod linux {
             Ok(())
         };
         match undo() {
+            // A restarted helper has to know that the default route is set.
+            Ok(()) if record.default_route.is_some() => save(&Record {
+                domains: Vec::new(),
+                default_route: Some(true),
+                ..record
+            }),
             Ok(()) => drop(std::fs::remove_file(record_path())),
             // The interface is gone when the tunnel stopped as well.
             Err(e) => eprintln!("nothing to clear: {e}"),
         }
-        // The forwarder ended with the service.
-        let client = Client::new(DEFAULT_COMMAND_SOCKET);
-        if !has_own_upstream(&client) {
-            let _ = client.send(&Request::SetUpstreamDns { port: None });
-        }
         ExitCode::SUCCESS
+    }
+
+    /// Take the forwarder away from the tunnel: it ended with the service, and
+    /// any program could take its port.
+    fn reset_upstream() {
+        const PAUSE: Duration = Duration::from_secs(1);
+        let client = Client::new(DEFAULT_COMMAND_SOCKET);
+        // A tunnel that does not run has forgotten the server.
+        if has_own_upstream(&client) != Some(false) {
+            return;
+        }
+        let start = Instant::now();
+        while let Err(e) = client.send(&Request::SetUpstreamDns { port: None }) {
+            // One more attempt at most: systemd and dpkg wait for this.
+            if start.elapsed() >= PAUSE {
+                eprintln!("the tunnel keeps its DNS server for other names: {e}");
+                return;
+            }
+            std::thread::sleep(PAUSE);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_default_route_is_set_only_while_it_is_needed() {
+            // Never touched, so systemd-resolved decides.
+            assert_eq!(default_route(None, false, true), None);
+            assert_eq!(default_route(None, false, false), None);
+            assert_eq!(default_route(None, true, true), Some(true));
+            assert_eq!(default_route(Some(true), true, true), None);
+            // The number of names fell below the limit again.
+            assert_eq!(default_route(Some(true), false, true), Some(false));
+            assert_eq!(default_route(Some(false), false, true), None);
+            assert_eq!(default_route(Some(false), true, true), Some(true));
+        }
+
+        #[test]
+        fn a_tunnel_without_domains_stays_a_default_route() {
+            assert_eq!(default_route(Some(false), false, false), Some(true));
+            assert_eq!(default_route(Some(true), false, false), None);
+        }
+
+        #[test]
+        fn a_record_of_an_older_version_is_read() {
+            let record: Record =
+                serde_json::from_str(r#"{"link":4,"domains":["a.test"]}"#).unwrap();
+            assert_eq!(record.link, 4);
+            assert_eq!(record.default_route, None);
+        }
     }
 }
