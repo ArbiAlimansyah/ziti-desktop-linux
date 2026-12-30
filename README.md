@@ -12,7 +12,7 @@ The app does not carry traffic. It connects to the command socket of a running `
 - show tunnel events and the service log,
 - send desktop notifications for sign-in prompts and service changes.
 
-Linux on x86_64 and arm64 is supported. Windows support is in testing: the app talks to the daemon over named pipes, but there is no signed installer yet. macOS is not supported yet.
+Ubuntu 22.04, 24.04 and 26.04 on x86_64 and arm64 are supported. Windows and macOS are not.
 
 ## Install
 
@@ -55,24 +55,38 @@ A user can have an own file in the app config directory (`~/.config/tech.chronol
 
 The app shows the daemon version under Settings. It warns on the start page when the daemon is older than 1.22.1.
 
+## Verify a download
+
+Each release has a build provenance attestation. It proves that the release workflow of this repository built the package, and it does not match a file that was replaced later. The check needs the [GitHub CLI](https://cli.github.com) 2.49 or newer, signed in to any account:
+
+```sh
+gh attestation verify ziti-desktop_*_amd64.deb --repo ArbiAlimansyah/ziti-desktop-linux
+```
+
+Releases before 0.5.0 have no attestation. The file `SHA256SUMS` of a release only shows a damaged download:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
 ## Build from source
 
 Requirements:
 
 - Node.js 24 (see `.nvmrc`) and pnpm 10 (see `packageManager` in `package.json`)
-- Rust stable
-- The Tauri system libraries, see the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). The tray icon also needs `libayatana-appindicator3-dev` (Debian, Ubuntu) or `libayatana-appindicator-gtk3-devel` (Fedora).
+- Rust with `rustup`, which installs the version of `rust-toolchain.toml`
+- The Tauri system libraries, see the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). The tray icon also needs `libayatana-appindicator3-dev`.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm check                          # lint, typecheck, frontend tests
-(cd src-tauri && cargo test)        # Rust tests
+(cd src-tauri && cargo test --features linux-helper)   # Rust tests, with the system service
 scripts/dns-test/run.sh <file.deb>  # installed package in an Ubuntu container
 pnpm tauri:dev                      # run against the local daemon
-pnpm tauri build --bundles rpm      # or deb, appimage
+pnpm tauri build                    # .deb package
 ```
 
-The packages are written to `src-tauri/target/release/bundle/`.
+The package is written to `src-tauri/target/release/bundle/deb/`.
 
 ## Repository layout
 
