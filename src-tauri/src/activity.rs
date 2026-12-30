@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::ipc::events::ServiceChanges;
 use crate::ipc::model::Event;
 
 /// Upper bound of kept events; older entries drop out first.
@@ -64,19 +65,26 @@ pub fn entry_for(event: &Event, time_ms: u64) -> Option<EventEntry> {
         return None;
     }
     let text = if event.needs_ext_login() {
-        "external login expired".to_owned()
-    } else if event.op == "bulkservice" {
-        let changes: Vec<String> = event
-            .added_services
+        "external login needed".to_owned()
+    } else if !event.notification.is_empty() {
+        let texts: Vec<&str> = event
+            .notification
             .iter()
-            .map(|s| format!("+{}", s.name))
-            .chain(
-                event
-                    .removed_services
-                    .iter()
-                    .map(|s| format!("-{}", s.name)),
-            )
+            .map(|n| n.message.as_str())
             .collect();
+        texts.join(", ")
+    } else if event.op == "bulkservice" {
+        let services = ServiceChanges::of(event);
+        let mut changes: Vec<String> = services
+            .signed()
+            .map(|(sign, name)| format!("{sign}{name}"))
+            .collect();
+        changes.extend(
+            services
+                .changed
+                .iter()
+                .map(|name| format!("{name} updated")),
+        );
         format!("services changed: {}", changes.join(", "))
     } else {
         match event.action.as_deref() {
@@ -85,8 +93,7 @@ pub fn entry_for(event: &Event, time_ms: u64) -> Option<EventEntry> {
         }
     };
     let identity = event
-        .identifier
-        .as_deref()
+        .identity_id()
         .and_then(|p| std::path::Path::new(p).file_stem()?.to_str())
         .unwrap_or("tunnel");
     Some(EventEntry {
@@ -105,7 +112,7 @@ pub fn now_ms() -> u64 {
 }
 
 /// Drop control characters and cap the length of daemon-supplied text.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     let mut out: String = text
         .chars()
         .filter(|c| !c.is_control())
@@ -266,6 +273,42 @@ mod tests {
                 identity: "ops".into(),
                 text: "services changed: +a, -b".into()
             })
+        );
+    }
+
+    #[test]
+    fn a_service_in_both_lists_is_updated() {
+        let e = event(
+            r#"{"Op":"bulkservice","Identifier":"/ids/ops.json",
+                "AddedServices":[{"Name":"a"}],"RemovedServices":[{"Name":"a"}]}"#,
+        );
+        assert_eq!(
+            entry_for(&e, 1).unwrap().text,
+            "services changed: a updated"
+        );
+    }
+
+    #[test]
+    fn a_login_request_names_its_identity() {
+        let e = event(
+            r#"{"Op":"identity","Action":"needs_ext_login","Id":{"Identifier":"/ids/ops.json"}}"#,
+        );
+        let entry = entry_for(&e, 1).unwrap();
+        assert_eq!(
+            (entry.identity.as_str(), entry.text.as_str()),
+            ("ops", "external login needed")
+        );
+    }
+
+    #[test]
+    fn notifications_show_their_text() {
+        let e = event(
+            r#"{"Op":"notification","Notification":[{"IdentityName":"ops","Identifier":"/ids/ops.json",
+                "Message":"All of the services of identity ops have timed out","Severity":"critical"}]}"#,
+        );
+        assert_eq!(
+            entry_for(&e, 1).unwrap().text,
+            "All of the services of identity ops have timed out"
         );
     }
 

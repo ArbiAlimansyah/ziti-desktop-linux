@@ -23,9 +23,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic_file;
 use crate::ipc::model::TunnelStatus;
+use crate::problem_log::ProblemLog;
 
 /// Login clock shared by the window and the event loop.
 pub static LOGIN_CLOCK: LazyLock<LoginClock> = LazyLock::new(LoginClock::default);
+
+/// Failures to save the login times.
+static SAVING: ProblemLog = ProblemLog::new();
 
 /// A longer time between two looks at a login is a gap: the computer slept, the
 /// clock was changed or the app got no status. The window asks every 15 s, but
@@ -174,7 +178,12 @@ impl LoginClock {
         let Ok(raw) = serde_json::to_vec(stored) else {
             return;
         };
-        let _ = atomic_file::write(path, &raw);
+        match atomic_file::write(path, &raw) {
+            Ok(()) => SAVING.works(),
+            Err(e) => {
+                SAVING.failed(format!("login times not saved: {e}"));
+            }
+        }
     }
 }
 

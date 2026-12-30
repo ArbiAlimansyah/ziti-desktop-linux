@@ -1,12 +1,12 @@
 //! Reader of the `ziti-edge-tunnel` event socket and mapping of events to
 //! desktop notices.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::model::Event;
+use super::model::{Event, Service};
 
 /// Default event socket on Linux and macOS (`ziti-edge-tunnel.c:162-170`).
 #[cfg(unix)]
@@ -24,14 +24,17 @@ const MAX_NAME_CHARS: usize = 64;
 /// Most service changes listed in one notice; the rest is counted.
 const MAX_LISTED_CHANGES: usize = 5;
 
-/// Kind of a desktop notification; the user can switch off each kind.
+/// Kind of a desktop notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind {
-    LoginExpired,
+    /// The user has to sign in or to enter an MFA code.
+    SignIn,
     ServicesChanged,
+    /// Name resolution goes around the tunnel; there is no switch for it.
+    Dns,
 }
 
-/// Switches for each notice kind, shared between the event thread and the
+/// Switches for the notice kinds, shared between the event thread and the
 /// window commands. Both kinds start switched on.
 pub struct NoticePrefs {
     login: AtomicBool,
@@ -60,8 +63,9 @@ impl NoticePrefs {
     /// Return true when notices of `kind` are switched on.
     pub fn allows(&self, kind: NoticeKind) -> bool {
         match kind {
-            NoticeKind::LoginExpired => self.login.load(Ordering::Relaxed),
+            NoticeKind::SignIn => self.login.load(Ordering::Relaxed),
             NoticeKind::ServicesChanged => self.services.load(Ordering::Relaxed),
+            NoticeKind::Dns => true,
         }
     }
 }
@@ -74,48 +78,68 @@ pub struct Notice {
     pub body: String,
 }
 
-/// Map an event to a notice, or `None` for events the user need not see.
+/// The services of a `bulkservice` event.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ServiceChanges<'a> {
+    pub added: Vec<&'a str>,
+    pub removed: Vec<&'a str>,
+    /// Same service with new settings. The daemon lists it as added and removed.
+    pub changed: Vec<&'a str>,
+}
+
+impl<'a> ServiceChanges<'a> {
+    pub fn of(event: &'a Event) -> Self {
+        let names = |list: &'a [Service]| list.iter().map(|s| s.name.as_str());
+        let removed: HashSet<&str> = names(&event.removed_services).collect();
+        let (changed, added): (Vec<&str>, Vec<&str>) =
+            names(&event.added_services).partition(|name| removed.contains(name));
+        Self {
+            removed: names(&event.removed_services)
+                .filter(|name| !changed.contains(name))
+                .collect(),
+            added,
+            changed,
+        }
+    }
+
+    /// List the added services with `+` and the removed ones with `-`.
+    pub fn signed(&self) -> impl Iterator<Item = (char, &'a str)> + '_ {
+        let sign = |sign| move |name: &&'a str| (sign, *name);
+        let added = self.added.iter().map(sign('+'));
+        added.chain(self.removed.iter().map(sign('-')))
+    }
+}
+
+/// Map an event to a notice, or `None` for events the user need not see. A
+/// service with new settings is none: the user has not won or lost anything.
+/// Notices about logins come from the status instead.
 pub fn notice_for(event: &Event) -> Option<Notice> {
-    let identity = identity_name(event.identifier.as_deref());
-    if event.needs_ext_login() {
-        return Some(Notice {
-            kind: NoticeKind::LoginExpired,
-            title: "Login expired".into(),
-            body: format!(
-                "{identity}: external login expired, services are paused until the next login."
-            ),
-        });
+    let services = ServiceChanges::of(event);
+    let total = services.signed().count();
+    if event.op != "bulkservice" || total == 0 {
+        return None;
     }
-    if event.op == "bulkservice" {
-        let total = event.added_services.len() + event.removed_services.len();
-        let mut changes: Vec<String> = event
-            .added_services
-            .iter()
-            .map(|s| format!("+{}", clean(&s.name)))
-            .chain(
-                event
-                    .removed_services
-                    .iter()
-                    .map(|s| format!("-{}", clean(&s.name))),
-            )
-            .take(MAX_LISTED_CHANGES)
-            .collect();
-        if total > MAX_LISTED_CHANGES {
-            changes.push(format!("+{} more", total - MAX_LISTED_CHANGES));
-        }
-        if !changes.is_empty() {
-            return Some(Notice {
-                kind: NoticeKind::ServicesChanged,
-                title: "Services changed".into(),
-                body: format!("{identity}: {}", changes.join(", ")),
-            });
-        }
+    let mut changes: Vec<String> = services
+        .signed()
+        .take(MAX_LISTED_CHANGES)
+        .map(|(sign, name)| format!("{sign}{}", clean(name)))
+        .collect();
+    if total > MAX_LISTED_CHANGES {
+        changes.push(format!("+{} more", total - MAX_LISTED_CHANGES));
     }
-    None
+    Some(Notice {
+        kind: NoticeKind::ServicesChanged,
+        title: "Services changed".into(),
+        body: format!(
+            "{}: {}",
+            identity_name(event.identity_id()),
+            changes.join(", ")
+        ),
+    })
 }
 
 /// Return the file stem of an identity path, the name the daemon shows.
-fn identity_name(identifier: Option<&str>) -> String {
+pub fn identity_name(identifier: Option<&str>) -> String {
     let path = std::path::Path::new(identifier.unwrap_or("unknown identity"));
     clean(
         path.file_stem()
@@ -127,7 +151,7 @@ fn identity_name(identifier: Option<&str>) -> String {
 /// Make a daemon-supplied name safe for a notification body: drop control
 /// characters, cap the length and escape the markup characters that some
 /// notification servers interpret (`&`, `<`, `>`).
-fn clean(name: &str) -> String {
+pub fn clean(name: &str) -> String {
     let mut chars = name.chars().filter(|c| !c.is_control());
     let mut out = String::new();
     for c in chars.by_ref().take(MAX_NAME_CHARS) {
@@ -211,16 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn expired_login_gives_notice_with_identity_name() {
-        let ev = parse(
-            r#"{"Op":"identity","Action":"needs_ext_login","Identifier":"/ids/ops-user.json"}"#,
-        );
-        let notice = notice_for(&ev).unwrap();
-        assert_eq!(notice.title, "Login expired");
-        assert!(notice.body.contains("ops-user"), "{}", notice.body);
-    }
-
-    #[test]
     fn service_changes_list_added_and_removed_names() {
         let ev = parse(
             r#"{"Op":"bulkservice","Action":"updated","Identifier":"/ids/a.json",
@@ -233,6 +247,29 @@ mod tests {
             "{}",
             notice.body
         );
+    }
+
+    #[test]
+    fn a_service_in_both_lists_is_only_changed() {
+        let ev = parse(
+            r#"{"Op":"bulkservice","Action":"updated","Identifier":"/ids/a.json",
+                "AddedServices":[{"Name":"gitea"},{"Name":"wiki"}],
+                "RemovedServices":[{"Name":"old"},{"Name":"gitea"}]}"#,
+        );
+        assert_eq!(
+            ServiceChanges::of(&ev),
+            ServiceChanges {
+                added: vec!["wiki"],
+                removed: vec!["old"],
+                changed: vec!["gitea"]
+            }
+        );
+        assert_eq!(notice_for(&ev).unwrap().body, "a: +wiki, -old");
+        let ev = parse(
+            r#"{"Op":"bulkservice","Action":"updated","Identifier":"/ids/a.json",
+                "AddedServices":[{"Name":"gitea"}],"RemovedServices":[{"Name":"gitea"}]}"#,
+        );
+        assert_eq!(notice_for(&ev), None);
     }
 
     #[test]
@@ -296,11 +333,9 @@ mod tests {
     #[test]
     fn notice_prefs_switch_each_kind() {
         let prefs = NoticePrefs::new();
-        assert!(
-            prefs.allows(NoticeKind::LoginExpired) && prefs.allows(NoticeKind::ServicesChanged)
-        );
+        assert!(prefs.allows(NoticeKind::SignIn) && prefs.allows(NoticeKind::ServicesChanged));
         prefs.set(true, false);
-        assert!(prefs.allows(NoticeKind::LoginExpired));
+        assert!(prefs.allows(NoticeKind::SignIn));
         assert!(!prefs.allows(NoticeKind::ServicesChanged));
     }
 }

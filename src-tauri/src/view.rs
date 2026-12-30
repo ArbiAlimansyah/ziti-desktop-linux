@@ -98,6 +98,16 @@ impl StatusView {
             daemon: daemon_info(&status.service_version.version),
         }
     }
+
+    /// Mark the identities without contact to their controller.
+    pub fn with_lost_contact(mut self, is_lost: impl Fn(&str) -> bool) -> Self {
+        for identity in &mut self.identities {
+            if is_lost(&identity.identifier) {
+                identity.health = identity.health.without_contact();
+            }
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +185,19 @@ mod tests {
                 .auth,
             None
         );
+    }
+
+    #[test]
+    fn only_the_identity_without_contact_is_unreachable() {
+        let status: TunnelStatus = serde_json::from_str(
+            r#"{"Identities":[{"Identifier":"/ids/a.json","Active":true},
+                {"Identifier":"/ids/b.json","Active":true}]}"#,
+        )
+        .unwrap();
+        let view = StatusView::build(&status, &[], &HashMap::new(), &HashMap::new(), |_| false)
+            .with_lost_contact(|id| id == "/ids/b.json");
+        assert_eq!(view.identities[0].health, Health::NoServices);
+        assert_eq!(view.identities[1].health, Health::Unreachable);
     }
 
     fn ext_status() -> TunnelStatus {

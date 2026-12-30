@@ -1,6 +1,7 @@
 //! Access to the local `ziti-edge-tunnel` daemon.
 
 pub mod client;
+pub mod contact;
 #[cfg(all(test, unix))]
 mod e2e;
 #[cfg(all(test, windows))]

@@ -9,6 +9,7 @@ mod login_clock;
 mod mfa;
 mod pause_control;
 mod power;
+mod prompts;
 mod services;
 mod settings;
 mod theme;
@@ -16,10 +17,10 @@ mod tray;
 mod view;
 
 use ziti_desktop_core::{
-    atomic_file, daemon, dns, identities, ipc, login, login_flow, login_gate, pause,
+    atomic_file, daemon, dns, identities, ipc, login, login_flow, login_gate, pause, problem_log,
 };
 
-use event_loop::{EVENT_LOG, NOTICE_PREFS};
+use event_loop::{read_status, CONTACT, EVENT_LOG, NOTICE_PREFS};
 use ipc::client::{Client, Request, DEFAULT_COMMAND_SOCKET};
 use ipc::expiry::EXPIRY_CACHE;
 use ipc::model::{is_authenticated, IdentityInfo, TunnelStatus};
@@ -85,7 +86,8 @@ fn exact_login_ends(
 async fn tunnel_status(app: AppHandle) -> Result<StatusView, String> {
     blocking(move || {
         let client = Client::new(DEFAULT_COMMAND_SOCKET);
-        let status = fresh_status(&client)?;
+        let status = read_status(&client)?;
+        CONTACT.forget_inactive(&status);
         pause_control::follow_status(&app, &status);
         // Older daemons reject or lack ListIdentities; the view then shows no login state.
         let infos = client.list_identities(&status).unwrap_or_default();
@@ -94,7 +96,8 @@ async fn tunnel_status(app: AppHandle) -> Result<StatusView, String> {
         let exact = exact_login_ends(&client, &status, &infos, now);
         Ok(StatusView::build(&status, &infos, &ends, &exact, |id| {
             login_clock::LOGIN_CLOCK.was_signed_in(id)
-        }))
+        })
+        .with_lost_contact(|id| CONTACT.is_lost(id, Instant::now())))
     })
     .await
 }
@@ -103,10 +106,14 @@ async fn tunnel_status(app: AppHandle) -> Result<StatusView, String> {
 #[tauri::command]
 async fn dns_check() -> Result<dns::check::DnsCheck, String> {
     blocking(|| {
-        let status = fresh_status(&Client::new(DEFAULT_COMMAND_SOCKET))?;
-        Ok(dns::check::run(&status))
+        let check = check_dns()?;
+        Ok(check)
     })
     .await
+}
+
+fn check_dns() -> Result<dns::check::DnsCheck, String> {
+    read_status(&Client::new(DEFAULT_COMMAND_SOCKET)).map(|status| dns::check::run(&status))
 }
 
 /// Start the external login of one identity and open the provider page in

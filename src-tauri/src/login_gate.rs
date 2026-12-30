@@ -51,6 +51,13 @@ impl LoginGate {
         Ok(())
     }
 
+    /// Return true while the browser login of `identifier` can still run.
+    pub fn is_open(&self, identifier: &str, now: Instant) -> bool {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.as_ref()
+            .is_some_and(|(id, until)| id == identifier && now < *until)
+    }
+
     /// Drop the open login of `identifier`, after its start failed before the
     /// browser opened. A login of another identity stays recorded.
     pub fn release(&self, identifier: &str) {
@@ -132,6 +139,17 @@ mod tests {
                 true
             })
             .is_err());
+    }
+
+    #[test]
+    fn a_login_is_open_for_its_identity_until_the_window_ends() {
+        let gate = LoginGate::default();
+        let t0 = Instant::now();
+        assert!(!gate.is_open("a", t0));
+        gate.start("a", t0, OPEN_LOGIN_WINDOW, |_| true).unwrap();
+        assert!(gate.is_open("a", t0));
+        assert!(!gate.is_open("b", t0));
+        assert!(!gate.is_open("a", t0 + OPEN_LOGIN_WINDOW));
     }
 
     #[test]

@@ -16,6 +16,19 @@ pub enum Health {
     ExtLoginExpired,
     MfaNeeded,
     NoServices,
+    /// The controller is out of reach, see `contact`.
+    Unreachable,
+}
+
+impl Health {
+    /// Take a lost contact to the controller into account. It explains missing
+    /// services, but a pending login, a missing code or a switch says more.
+    pub fn without_contact(self) -> Self {
+        match self {
+            Health::Ok | Health::NoServices => Health::Unreachable,
+            other => other,
+        }
+    }
 }
 
 /// Classify one identity. An expired external login wins over a missing
@@ -250,6 +263,20 @@ mod tests {
         let mut id = identity("a", &["x.example"]);
         id.mfa_needed = true;
         assert_eq!(identity_health(&id), Health::MfaNeeded);
+    }
+
+    #[test]
+    fn a_lost_contact_shows_only_when_nothing_else_is_wrong() {
+        for health in [Health::Ok, Health::NoServices] {
+            assert_eq!(health.without_contact(), Health::Unreachable);
+        }
+        for health in [Health::Disabled, Health::ExtLoginExpired, Health::MfaNeeded] {
+            assert_eq!(health.without_contact(), health);
+        }
+        assert_eq!(
+            serde_json::to_value(Health::Unreachable).unwrap(),
+            "unreachable"
+        );
     }
 
     #[test]

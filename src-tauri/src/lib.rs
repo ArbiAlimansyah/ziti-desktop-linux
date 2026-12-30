@@ -11,5 +11,6 @@ pub mod login;
 pub mod login_flow;
 pub mod login_gate;
 pub mod pause;
+pub mod problem_log;
 #[cfg(target_os = "linux")]
 pub mod socket_access;
