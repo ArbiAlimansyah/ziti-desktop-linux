@@ -627,6 +627,14 @@ mod tests {
             .ends_with("(os error 13)"));
         starts(IpcError::Untrusted("x".into()), "tunnel socket not trusted");
         starts(
+            IpcError::Timeout { sent: false },
+            "the tunnel does not answer",
+        );
+        starts(
+            IpcError::Timeout { sent: true },
+            "the tunnel did not answer in time",
+        );
+        starts(
             IpcError::Daemon("x".into()),
             "tunnel rejected the command: ",
         );

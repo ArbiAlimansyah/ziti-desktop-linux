@@ -46,11 +46,11 @@ globalThis.window = {
 globalThis.localStorage = { getItem: () => null, setItem: () => {} }
 // Outside a component Vue warns about the mount hooks; nothing mounts here.
 mock.method(console, 'warn', () => {})
-let signIn, status, actionError, addByUrl, retrySignIn, dismissSignIn, login, refresh, remove
+let signIn, registered, status, actionError, addByUrl, retrySignIn, dismissSignIn, login, refresh, remove
 before(async () => {
   // Loaded late, because the module needs the globals above.
   const { useTunnelStatus } = await import('../app/composables/useTunnelStatus.ts')
-  ;({ signIn, status, actionError, addByUrl, retrySignIn, dismissSignIn, login, refresh, remove } = useTunnelStatus())
+  ;({ signIn, registered, status, actionError, addByUrl, retrySignIn, dismissSignIn, login, refresh, remove } = useTunnelStatus())
 })
 
 const request = { name: 'a', url: 'https://controller.example.com', provider: 'idp', enroll: true }
@@ -58,6 +58,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 
 beforeEach(async () => {
   dismissSignIn()
+  registered.value.clear()
   identities = []
   refuse = null
   await refresh()
@@ -87,6 +88,45 @@ test('the notice goes away when the identity is signed in, also after the limit'
   await settle()
   identities = [{ ...A, health: 'ok' }]
   await refresh()
+  assert.equal(signIn.value, null)
+})
+
+test('a new account is asked for its second sign-in and not told that it took too long', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await addByUrl(request)
+  // Listed, but the daemon has not asked for the login yet.
+  identities = [{ ...A, health: 'no_services' }]
+  await refresh()
+  assert.equal(signIn.value.registered, false)
+  identities = [A]
+  await refresh()
+  assert.equal(signIn.value.registered, true)
+  assert.equal(describeSignIn(signIn.value, identities).title, 'Your account is registered')
+  assert.ok(registered.value.has(A.identifier))
+  t.mock.timers.tick(SIGN_IN_LIMIT_MS)
+  await settle()
+  assert.equal(signIn.value.late, false)
+
+  calls.length = 0
+  await retrySignIn()
+  assert.equal(calls[0][0], 'external_login')
+  assert.equal(signIn.value.registered, false)
+  t.mock.timers.tick(SIGN_IN_LIMIT_MS)
+  await settle()
+  // A late second sign-in must not send the user back to the registration.
+  assert.equal(signIn.value.late, true)
+  assert.equal(describeSignIn(signIn.value, identities).hint, null)
+  identities = [{ ...A, health: 'ok' }]
+  await refresh()
+  assert.equal(signIn.value, null)
+})
+
+test('a new account without services is not reported as failed', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await addByUrl(request)
+  identities = [{ ...A, health: 'no_services' }]
+  t.mock.timers.tick(SIGN_IN_LIMIT_MS)
+  await settle()
   assert.equal(signIn.value, null)
 })
 

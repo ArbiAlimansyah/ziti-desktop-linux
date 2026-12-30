@@ -8,7 +8,7 @@ import { describeOverlap, fileName, healthBadge, healthHint, identitiesNeedingAt
 
 useSeoMeta({ title: 'Ziti Desktop', description: 'Tunnel status per identity.' })
 
-const { status, error, paused, pauseBusy, loginBusy, loginButton, actionError, signIn, login, refresh, togglePause, setEnabled } = useTunnelStatus()
+const { status, error, paused, pauseBusy, loginBusy, loginButton, actionError, signIn, registered, login, refresh, togglePause, setEnabled } = useTunnelStatus()
 const { warning: dnsWarning } = useDnsCheck()
 
 function summary(s: StatusView) {
@@ -99,7 +99,7 @@ const overlaps = computed(() => (status.value?.overlaps ?? []).map(o => ({ o, ke
               <span v-if="i.identifier !== signIn?.identifier && healthHint(i.health)" class="muted id-row__login">
                 {{ healthHint(i.health) }}
               </span>
-              <span v-if="i.identifier !== signIn?.identifier && neverSignedIn(i)" class="muted id-row__login">
+              <span v-if="i.identifier !== signIn?.identifier && !registered.has(i.identifier) && neverSignedIn(i)" class="muted id-row__login">
                 Sign-in refused? If you have never used this Tunnel, remove this identity and add it again with "First time here" or "New account".
               </span>
               <span v-if="loginEndText(i, shortTime)" class="muted id-row__login" :title="i.loginEndExact ? 'Read from the tunnel diagnostics' : 'Estimate from the longest login span seen'">{{ loginEndText(i, shortTime) }}</span>

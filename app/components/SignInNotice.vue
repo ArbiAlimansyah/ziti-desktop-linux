@@ -17,7 +17,7 @@ async function retry() {
     busy.value = false
   }
   // The button is gone after a new start; keep the keyboard focus here.
-  if (!signIn.value?.late)
+  if (!signIn.value?.late && !signIn.value?.registered)
     box.value?.focus()
 }
 </script>
@@ -29,9 +29,9 @@ async function retry() {
       <p v-if="text.hint" class="sign-in__hint">
         {{ text.hint }}
       </p>
-      <div v-if="signIn.late" class="sign-in__actions">
+      <div v-if="signIn.late || signIn.registered" class="sign-in__actions">
         <UiButton size="sm" :loading="busy" @click="retry">
-          Try again
+          {{ signIn.registered ? 'Sign in' : 'Try again' }}
         </UiButton>
         <UiButton size="sm" variant="ghost" :disabled="busy" @click="dismissSignIn">
           Dismiss

@@ -9,7 +9,7 @@ use crate::identities::check_known;
 use crate::ipc::client::{Client, Request};
 use crate::ipc::model::{is_authenticated, IdentityInfo, TunnelStatus};
 use crate::login;
-use crate::login_gate::{LoginGate, OPEN_ENROLLMENT_WINDOW, OPEN_LOGIN_WINDOW};
+use crate::login_gate::{LoginGate, OPEN_BROWSER_WINDOW, OPEN_LOGIN_WINDOW};
 use crate::pause::lock_switching;
 
 /// Longest waits of the sequences; the tests use shorter ones.
@@ -64,12 +64,20 @@ pub fn start_external_login(
     gate.start(identifier, Instant::now(), OPEN_LOGIN_WINDOW, |other| {
         login_is_open(Some(&status), &infos, other)
     })?;
-    if refreshable {
-        return client
+    let login_url = if refreshable {
+        client
             .external_auth(identifier, provider)
-            .map_err(|e| e.to_string());
-    }
-    restart_login(client, waits, identifier, provider)
+            .map_err(|e| e.to_string())
+    } else {
+        restart_login(client, waits, identifier, provider)
+    }?;
+    browser_opens(gate, identifier);
+    Ok(login_url)
+}
+
+/// Count the time of an open login from now on. Its own start always passes.
+fn browser_opens(gate: &LoginGate, identifier: &str) {
+    let _ = gate.start(identifier, Instant::now(), OPEN_BROWSER_WINDOW, |_| false);
 }
 
 /// Switch an identity off and on, then start its external login. The tunnel
@@ -167,11 +175,11 @@ pub fn enroll_new_identity(
 ) -> Result<(String, String), String> {
     // The daemon names the identity file only in its reply.
     let pending = format!("new:{name}");
-    claim_login(client, gate, &pending, OPEN_ENROLLMENT_WINDOW)?;
+    claim_login(client, gate, &pending, OPEN_BROWSER_WINDOW)?;
     let reply = client.enroll_by_url(name, url, provider);
     gate.release(&pending);
     let (identifier, login_url) = reply.map_err(|e| e.to_string())?;
-    claim_login(client, gate, &identifier, OPEN_ENROLLMENT_WINDOW)?;
+    claim_login(client, gate, &identifier, OPEN_BROWSER_WINDOW)?;
     Ok((identifier, login_url))
 }
 
@@ -224,7 +232,10 @@ fn sign_in_added(
     let provider = provider.map(str::to_owned).or(offered);
     claim_login(client, gate, &identifier, OPEN_LOGIN_WINDOW)?;
     match client.external_auth(&identifier, provider.as_deref()) {
-        Ok(login_url) => Ok((identifier, login_url)),
+        Ok(login_url) => {
+            browser_opens(gate, &identifier);
+            Ok((identifier, login_url))
+        }
         Err(e) => {
             gate.release(&identifier);
             Err(e.to_string())
@@ -248,6 +259,16 @@ mod tests {
 
     fn login(daemon: &FakeDaemon, gate: &LoginGate, identifier: &str) -> Result<String, String> {
         start_external_login(&daemon.client(), gate, SHORT, identifier, None)
+    }
+
+    #[test]
+    fn a_login_blocks_others_only_as_long_as_the_browser_page_works() {
+        let daemon = FakeDaemon::new(vec![identity(A, true)]);
+        let gate = LoginGate::default();
+        login(&daemon, &gate, A).unwrap();
+        let now = Instant::now();
+        assert!(gate.is_open(A, now + Duration::from_secs(59)));
+        assert!(!gate.is_open(A, now + OPEN_BROWSER_WINDOW));
     }
 
     #[test]

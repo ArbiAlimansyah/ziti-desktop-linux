@@ -47,6 +47,12 @@ impl Prompt {
                 "MFA code ends soon",
                 "enter a new code in Ziti Desktop within a few minutes, or services stop.",
             ),
+            // Without MFA on this computer the daemon does not say whether the
+            // user has to set it up or has done so on another one.
+            Prompt::Code if !identity.mfa_enabled => (
+                "MFA needed",
+                "open Ziti Desktop to set up MFA or to enter a code.",
+            ),
             Prompt::Code => (
                 "MFA code needed",
                 "enter a code in Ziti Desktop to use the services.",
@@ -232,9 +238,14 @@ mod tests {
         code.mfa_needed = true;
         assert_eq!(
             look_with(&mut prompts, vec![code.clone()], expected),
+            ["MFA needed, a"]
+        );
+        assert!(look_with(&mut prompts, vec![code.clone()], expected).is_empty());
+        code.mfa_enabled = true;
+        assert_eq!(
+            look_with(&mut Prompts::default(), vec![code], expected),
             ["MFA code needed, a"]
         );
-        assert!(look_with(&mut prompts, vec![code], expected).is_empty());
     }
 
     #[test]

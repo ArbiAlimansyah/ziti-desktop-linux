@@ -13,6 +13,11 @@ fi
 if [ "$1" = purge ] || { [ "$1" = remove ] && cmp -s "$AUTOSTART_NOTED" "$AUTOSTART"; }; then
     rm -f "$AUTOSTART"
 fi
+# A version before 0.5.0 does not know the file, so nobody could switch it off.
+# A changed or deleted file stays noted, so a later upgrade keeps that choice.
+if [ "$1" = upgrade ] && dpkg --compare-versions "$2" lt 0.5.0 && cmp -s "$AUTOSTART_NOTED" "$AUTOSTART"; then
+    rm -f "$AUTOSTART" "$AUTOSTART_NOTED"
+fi
 if [ "$1" = remove ] || [ "$1" = purge ]; then
     rm -f /var/lib/ziti-desktop/tunnel-set-up "$AUTOSTART_NOTED"
     rmdir /var/lib/ziti-desktop 2>/dev/null || true

@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { loginAction, rememberProviders } from '../health.mjs'
-import { SIGN_IN_LIMIT_MS, signInDone } from '../signin.mjs'
+import { registrationDone, SIGN_IN_LIMIT_MS, signInDone } from '../signin.mjs'
 
 export interface AddressView { text: string, link: string | null }
 export interface ServiceView {
@@ -70,6 +70,10 @@ export interface SignIn {
   name: string
   enroll: boolean
   late: boolean
+  /** The registration of a new account is done; one more sign-in connects it. */
+  registered: boolean
+  /** The account was registered in this session, so it exists at the controller. */
+  known: boolean
   /** Null after "Login again" of an identity that is already listed. */
   request: UrlRequest | null
 }
@@ -91,6 +95,8 @@ const actionError = ref<string | null>(null)
 /** The backend allows one open sign-in at a time, so one entry is enough. */
 const signIn = shallowRef<SignIn | null>(null)
 let signInTimer: ReturnType<typeof setTimeout> | undefined
+/** Identifiers of the accounts that were registered in this session. */
+const registered = ref(new Set<string>())
 // Last external login provider per identity; kept across app starts because
 // the daemon clears the provider list once a login succeeds.
 const PROVIDERS_KEY = 'ziti-desktop.login-providers'
@@ -129,8 +135,7 @@ async function refresh() {
       return
     status.value = reply
     error.value = null
-    if (signIn.value && signInDone(signIn.value, reply.identities))
-      dismissSignIn()
+    followSignIn(reply.identities)
     const next = rememberProviders(knownProviders.value, status.value.identities)
     if (JSON.stringify(next) !== JSON.stringify(knownProviders.value)) {
       knownProviders.value = next
@@ -147,14 +152,33 @@ async function refresh() {
   }
 }
 
+/** Bring the notice about an open sign-in up to date with the status. */
+function followSignIn(identities: IdentityView[]) {
+  const open = signIn.value
+  if (!open)
+    return
+  if (!open.registered && registrationDone(open, identities)) {
+    registered.value.add(open.identifier)
+    clearTimeout(signInTimer)
+    signIn.value = { ...open, late: false, registered: true }
+  }
+  else if (signInDone(open, identities)) {
+    dismissSignIn()
+  }
+}
+
 /** Remember an open sign-in; it counts as failed when it is not done after the limit of the daemon. */
-function watchSignIn(started: Omit<SignIn, 'late'>) {
+function watchSignIn(started: Omit<SignIn, 'late' | 'registered' | 'known'>) {
   dismissSignIn()
-  const open = { ...started, late: false }
+  const open = { ...started, late: false, registered: false, known: registered.value.has(started.identifier) }
   signIn.value = open
   signInTimer = setTimeout(async () => {
     await refresh()
-    if (signIn.value === open)
+    if (signIn.value !== open)
+      return
+    if (signInDone(open, status.value?.identities ?? [], true))
+      dismissSignIn()
+    else
       signIn.value = { ...open, late: true }
   }, SIGN_IN_LIMIT_MS)
 }
@@ -175,7 +199,7 @@ async function addByUrl(request: UrlRequest) {
   }
 }
 
-/** Start the timed out sign-in again; a listed identity uses its login button. */
+/** Start a timed out sign-in again, or the second one of a new account; a listed identity uses its login button. */
 async function retrySignIn() {
   const last = signIn.value
   if (!last)
@@ -318,5 +342,5 @@ export function useTunnelStatus() {
     if (--users === 0)
       stop()
   })
-  return { status, error, paused, pauseBusy, loginBusy, actionError, signIn, addByUrl, retrySignIn, dismissSignIn, refresh, login, loginButton, mfaEnroll, mfaCode, togglePause, setEnabled, remove }
+  return { status, error, paused, pauseBusy, loginBusy, actionError, signIn, registered, addByUrl, retrySignIn, dismissSignIn, refresh, login, loginButton, mfaEnroll, mfaCode, togglePause, setEnabled, remove }
 }

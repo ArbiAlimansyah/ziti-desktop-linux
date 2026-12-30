@@ -15,7 +15,7 @@ use crate::pause_control;
 use crate::problem_log::ProblemLog;
 use crate::prompts::Prompts;
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -68,7 +68,16 @@ pub fn follow_events(app: AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || {
         let mut prompts = Prompts::default();
-        run_after(&wakes, REFRESH_GAP, || refresh(&handle, &mut prompts));
+        let mut failed = false;
+        run_after(&wakes, REFRESH_GAP, RECONNECT_GAP, || {
+            let read = refresh(&handle, &mut prompts);
+            // While reads fail the window retries on its own.
+            if read || !failed {
+                let _ = handle.emit("tunnel-event", ());
+            }
+            failed = !read;
+            read
+        });
     });
     loop {
         match connect_events(Path::new(DEFAULT_EVENT_SOCKET)) {
@@ -95,12 +104,22 @@ pub fn follow_events(app: AppHandle) {
 }
 
 /// Call `run` for each wake, with `gap` between two calls. Wakes during the gap
-/// give one call at its end, so the last one of a burst is never lost. Returns
-/// when the senders are gone.
-fn run_after(wakes: &Receiver<()>, gap: Duration, mut run: impl FnMut()) {
-    while wakes.recv().is_ok() {
+/// give one call at its end, so the last one of a burst is never lost. When
+/// `run` returns false it is called again after `retry`, also without a wake.
+/// Returns when the senders are gone.
+fn run_after(wakes: &Receiver<()>, gap: Duration, retry: Duration, mut run: impl FnMut() -> bool) {
+    let mut done = true;
+    loop {
+        let wake = if done {
+            wakes.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            wakes.recv_timeout(retry)
+        };
+        if wake == Err(RecvTimeoutError::Disconnected) {
+            return;
+        }
         while wakes.try_recv().is_ok() {}
-        run();
+        done = run();
         std::thread::sleep(gap);
     }
 }
@@ -128,23 +147,24 @@ fn handle_event(app: &AppHandle, event: &Event, notices: &mut Throttle, wake: &S
     }
 }
 
-/// Read the status after events: record logins and expiries, tell the user
-/// about a needed sign-in and signal the window. This also runs while the
-/// window is closed.
-fn refresh(app: &AppHandle, prompts: &mut Prompts) {
-    if let Ok(status) = read_status(&Client::new(DEFAULT_COMMAND_SOCKET)) {
-        LOGIN_CLOCK.observe(&status, unix_now());
-        CONTACT.forget_inactive(&status);
-        pause_control::follow_status(app, &status);
+/// Read the status after events: record logins and expiries and tell the user
+/// about a needed sign-in. This also runs while the window is closed. Returns
+/// false when the status could not be read.
+fn refresh(app: &AppHandle, prompts: &mut Prompts) -> bool {
+    let status = read_status(&Client::new(DEFAULT_COMMAND_SOCKET));
+    if let Ok(status) = &status {
+        LOGIN_CLOCK.observe(status, unix_now());
+        CONTACT.forget_inactive(status);
+        pause_control::follow_status(app, status);
         let now = Instant::now();
-        let notices = prompts.update(&status, |id| {
+        let notices = prompts.update(status, |id| {
             LOGIN_CLOCK.was_signed_in(id) && !LOGIN_GATE.is_open(id, now)
         });
         for notice in notices {
             show(app, &notice);
         }
     }
-    let _ = app.emit("tunnel-event", ());
+    status.is_ok()
 }
 
 /// Show a desktop notice, unless the user has switched its kind off.
@@ -175,8 +195,10 @@ mod tests {
         let (wake, wakes) = channel();
         let (run, runs) = channel();
         let worker = std::thread::spawn(move || {
-            run_after(&wakes, Duration::from_millis(200), || {
-                run.send(Instant::now()).unwrap()
+            let gap = Duration::from_millis(200);
+            run_after(&wakes, gap, gap, || {
+                run.send(Instant::now()).unwrap();
+                true
             });
         });
         let wait = Duration::from_secs(5);
@@ -192,5 +214,28 @@ mod tests {
         drop(wake);
         worker.join().unwrap();
         assert!(runs.recv().is_err(), "one run covers the whole burst");
+    }
+
+    #[test]
+    fn a_failed_run_is_repeated_without_a_new_wake() {
+        let (wake, wakes) = channel();
+        let (run, runs) = channel();
+        let worker = std::thread::spawn(move || {
+            let mut count = 0;
+            let short = Duration::from_millis(10);
+            run_after(&wakes, short, short, || {
+                count += 1;
+                run.send(count).unwrap();
+                count == 3
+            });
+        });
+        wake.send(()).unwrap();
+        let wait = Duration::from_secs(5);
+        for expected in 1..=3 {
+            assert_eq!(runs.recv_timeout(wait), Ok(expected));
+        }
+        assert!(runs.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(wake);
+        worker.join().unwrap();
     }
 }

@@ -10,15 +10,14 @@
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long a started login blocks others when its identity never reports a
-/// successful login. A browser login with a second factor usually ends well
-/// within this time.
+/// How long a login blocks others while it starts: the identity restarts and
+/// the daemon asks the controller and the provider. `OPEN_BROWSER_WINDOW`
+/// replaces it once the browser opens.
 pub const OPEN_LOGIN_WINDOW: Duration = Duration::from_secs(120);
 
-/// The same for the registration of a new identity. The daemon closes its
-/// callback after 60 seconds, and a cancelled registration leaves no identity
-/// whose login button could start over.
-pub const OPEN_ENROLLMENT_WINDOW: Duration = Duration::from_secs(62);
+/// The same from the moment the daemon has handed out the sign-in page. It
+/// closes its callback after 60 seconds, so no sign-in can end later.
+pub const OPEN_BROWSER_WINDOW: Duration = Duration::from_secs(62);
 
 #[derive(Default)]
 pub struct LoginGate {
@@ -110,9 +109,9 @@ mod tests {
     fn a_cancelled_registration_blocks_for_a_shorter_time() {
         let gate = LoginGate::default();
         let t0 = Instant::now();
-        gate.start("new", t0, OPEN_ENROLLMENT_WINDOW, |_| true)
+        gate.start("new", t0, OPEN_BROWSER_WINDOW, |_| true)
             .unwrap();
-        let next = t0 + OPEN_ENROLLMENT_WINDOW;
+        let next = t0 + OPEN_BROWSER_WINDOW;
         gate.start("b", next, OPEN_LOGIN_WINDOW, |_| true).unwrap();
     }
 

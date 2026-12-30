@@ -39,15 +39,14 @@ const PROBLEMS = {
 export function connectionKind(error) {
   if (error.startsWith('tunnel socket not trusted'))
     return 'untrusted'
+  if (error.startsWith('the tunnel does not answer') || error.startsWith('the tunnel did not answer in time'))
+    return 'timeout'
   if (!error.startsWith('tunnel socket not reachable'))
     return 'other'
   // ENOENT and ECONNREFUSED: no daemon listens on the socket.
   if (/\(os error (?:2|111)\)/.test(error))
     return 'stopped'
-  if (/\(os error (?:1|13)\)/.test(error))
-    return 'denied'
-  // A read timeout of a socket ends with EAGAIN.
-  return /timed out|\(os error (?:11|110)\)/.test(error) ? 'timeout' : 'other'
+  return /\(os error (?:1|13)\)/.test(error) ? 'denied' : 'other'
 }
 
 /**
