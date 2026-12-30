@@ -45,7 +45,11 @@ main() {
         curl -fsSL --retry 5 --retry-all-errors -o "$tgz" "https://github.com/openziti/ziti/releases/download/v$ZITI_VERSION/ziti-linux-amd64-$ZITI_VERSION.tar.gz"
         echo "$ZITI_SHA256  $tgz" | sha256sum -c --quiet
     fi
-    tar -xzf "$tgz" -C "$cache" ziti
+    # Unpacked aside and moved, because several runs can share the cache.
+    unpack=$(mktemp -d "$cache/unpack.XXXXXX")
+    tar -xzf "$tgz" -C "$unpack" ziti
+    mv -f "$unpack/ziti" "$cache/ziti"
+    rmdir "$unpack"
 
     $tool image inspect "$image" >/dev/null 2>&1 ||
         retry $tool build --build-arg "UBUNTU=$ubuntu" -t "$image" "$here"
