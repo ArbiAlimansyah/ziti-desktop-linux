@@ -500,9 +500,16 @@ check "a tunnel that was switched off stays off in the next upgrade" bash -c '! 
 
 say "autostart file of the administrator"
 check "an upgrade from a version without the file brings it" test -e "$autostart"
+dpkg --force-downgrade -i "$work/old.deb" >"$work/back.log" 2>&1
+check "going back to a version without the file removes it" test ! -e "$autostart"
+apt-get install -y "$deb" >/dev/null 2>&1
+check "the next upgrade brings it again" test -e "$autostart"
 rm -f "$autostart"
 apt-get install -y --reinstall "$deb" >/dev/null 2>&1
 check "a deleted file stays away in an upgrade" test ! -e "$autostart"
+dpkg --force-downgrade -i "$work/old.deb" >"$work/back.log" 2>&1
+apt-get install -y "$deb" >/dev/null 2>&1
+check "a deleted file stays away after going back and forth" test ! -e "$autostart"
 echo "Hidden=true" >"$autostart"
 apt-get install -y --reinstall "$deb" >/dev/null 2>&1
 check "a changed file stays as it is in an upgrade" test "$(cat "$autostart")" = "Hidden=true"
