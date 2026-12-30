@@ -3,9 +3,12 @@
 //! Ignored by default. `scripts/e2e/run.sh` starts a quickstart network and the
 //! daemon, then runs `cargo test -- --ignored e2e_` with these variables:
 //! `ZD_E2E_SOCKET` (command socket), `ZD_E2E_JWT` (one-time enrollment token file),
-//! `ZD_E2E_SERVICE` (service name the identity may dial).
+//! `ZD_E2E_SERVICE` (service name the identity may dial),
+//! `ZD_E2E_TUNNEL_VERSION` (release of the daemon). The daemon starts with two
+//! identities: one with a certificate, and one that has never signed in.
 
 use super::client::{Client, Request};
+use super::model::is_authenticated;
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
@@ -49,7 +52,9 @@ fn e2e_identity_lifecycle() {
         status
             .identities
             .into_iter()
-            .find(|i| i.loaded && i.services.iter().any(|s| s.name == service))
+            // the host identity may show the same service
+            .find(|i| i.identifier.ends_with("/e2e-client.json"))
+            .filter(|i| i.loaded && i.services.iter().any(|s| s.name == service))
     });
     assert!(id.active);
     assert!(!id.needs_ext_auth);
@@ -82,6 +87,39 @@ fn e2e_identity_lifecycle() {
             .any(|i| i.identifier == id.identifier))
         .then_some(())
     });
+}
+
+/// Daemon 1.22.1 crashes when it lists an identity that has not signed in, so
+/// the app must not ask it. A newer daemon must list it and stay alive.
+#[test]
+#[ignore]
+fn e2e_lists_an_identity_that_has_not_signed_in() {
+    let client = client();
+    let version = env("ZD_E2E_TUNNEL_VERSION");
+    let new = wait_for("identity that asks for a sign-in", || {
+        let status = client.status().ok()?;
+        assert!(status.service_version.version.contains(&version));
+        status.identities.into_iter().find(|i| i.needs_ext_auth)
+    })
+    .identifier;
+
+    if version == "1.22.1" {
+        assert!(client.list_identities().expect("no list").is_empty());
+    } else {
+        let (infos, host) = wait_for("signed-in identity in the list", || {
+            let infos = client.list_identities().expect("identity list");
+            let host = infos
+                .iter()
+                .map(|i| i.config.clone())
+                .find(|id| is_authenticated(&infos, id))?;
+            Some((infos, host))
+        });
+        assert!(infos.iter().any(|i| i.config == new));
+        assert!(!is_authenticated(&infos, &new));
+        // It uses a certificate, so there is no login that could expire.
+        assert_eq!(client.login_expiry(&host).expect("dump"), None);
+    }
+    client.status().expect("the daemon still runs");
 }
 
 #[test]
