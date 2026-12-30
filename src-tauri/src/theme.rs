@@ -63,7 +63,9 @@ pub fn system_dark() -> Option<bool> {
 /// Call `on_change` with the dark flag on each change of the system scheme.
 pub fn watch_system_dark(on_change: impl Fn(bool)) {
     #[cfg(target_os = "linux")]
-    let _ = portal::watch(|scheme| on_change(is_dark(scheme)));
+    if let Err(e) = portal::watch(|scheme| on_change(is_dark(scheme))) {
+        eprintln!("changes of the system colour scheme are not followed: {e}");
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = on_change;
 }

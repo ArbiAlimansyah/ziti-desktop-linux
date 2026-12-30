@@ -21,7 +21,12 @@ pub const DEFAULT_COMMAND_SOCKET: &str = "/tmp/.ziti/ziti-edge-tunnel.sock";
 #[cfg(windows)]
 pub const DEFAULT_COMMAND_SOCKET: &str = r"\\.\pipe\ziti-edge-tunnel.sock";
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest time for a connection, and for a command the daemon answers itself.
+const LOCAL_LIMIT: Duration = Duration::from_secs(10);
+/// Longest time for a command that the daemon answers only after requests to
+/// the controller or the identity provider. Its own limits add up to 35 s: 15 s
+/// for the controller, and 10 s each to connect to the provider and to ask it.
+const NETWORK_LIMIT: Duration = Duration::from_secs(45);
 /// Upper bound of one reply line; a status with many identities stays far below it.
 const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -89,6 +94,19 @@ pub enum Request {
 }
 
 impl Request {
+    /// Longest time until the reply must be complete.
+    fn limit(&self) -> Duration {
+        match self {
+            Request::AddIdentity { .. }
+            | Request::AddIdentityByUrl { .. }
+            | Request::ExternalAuth { .. }
+            | Request::EnableMfa { .. }
+            | Request::VerifyMfa { .. }
+            | Request::SubmitMfa { .. } => NETWORK_LIMIT,
+            _ => LOCAL_LIMIT,
+        }
+    }
+
     /// Build the JSON envelope `{"Command": ..., "Data": ...}`.
     pub fn to_json(&self) -> Value {
         match self {
@@ -167,6 +185,10 @@ impl Request {
 #[derive(Debug)]
 pub enum IpcError {
     Io(std::io::Error),
+    /// The time limit ran out. After `sent` the daemon may still run the command.
+    Timeout {
+        sent: bool,
+    },
     Protocol(String),
     Daemon(String),
     Untrusted(String),
@@ -176,6 +198,11 @@ impl std::fmt::Display for IpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             IpcError::Io(e) => write!(f, "tunnel socket not reachable: {e}"),
+            IpcError::Timeout { sent: true } => write!(
+                f,
+                "the tunnel did not answer in time, it may still work on the command"
+            ),
+            IpcError::Timeout { sent: false } => write!(f, "the tunnel does not answer"),
             IpcError::Protocol(e) => write!(f, "unexpected reply from tunnel: {e}"),
             IpcError::Daemon(e) => write!(f, "tunnel rejected the command: {e}"),
             IpcError::Untrusted(e) => write!(f, "tunnel socket not trusted: {e}"),
@@ -185,7 +212,12 @@ impl std::fmt::Display for IpcError {
 
 impl From<std::io::Error> for IpcError {
     fn from(e: std::io::Error) -> Self {
-        IpcError::Io(e)
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        match e.kind() {
+            // A socket timeout is reported as `WouldBlock` on Unix.
+            TimedOut | WouldBlock => IpcError::Timeout { sent: true },
+            _ => IpcError::Io(e),
+        }
     }
 }
 
@@ -217,30 +249,52 @@ impl Client {
     /// Send one request and return the `Data` field of a successful reply.
     #[cfg(unix)]
     pub fn send(&self, request: &Request) -> Result<Value, IpcError> {
-        verify_socket_owner(&self.socket, &self.trusted_uids)?;
-        let mut stream = std::os::unix::net::UnixStream::connect(&self.socket)?;
-        verify_peer(&stream, &self.trusted_uids)?;
-        stream.set_write_timeout(Some(TIMEOUT))?;
+        self.send_within(request, request.limit())
+    }
+
+    /// [`Client::send`] with one time limit for the whole exchange.
+    #[cfg(unix)]
+    fn send_within(&self, request: &Request, limit: Duration) -> Result<Value, IpcError> {
+        let until = std::time::Instant::now() + limit;
+        let mut stream = connect(&self.socket, &self.trusted_uids, limit.min(LOCAL_LIMIT))?;
+        stream.set_write_timeout(Some(limit))?;
         let mut payload = request.to_json().to_string();
         payload.push('\n');
         stream.write_all(payload.as_bytes())?;
-        let reader = Deadline {
-            stream,
-            until: std::time::Instant::now() + TIMEOUT,
-        };
+        let reader = Deadline { stream, until };
         read_reply(std::io::Read::take(reader, MAX_REPLY_BYTES))
+    }
+
+    /// Send one request, and again every `step` until `deadline` while the
+    /// daemon cannot be reached. A command that the daemon got is not repeated.
+    pub fn send_when_reachable(
+        &self,
+        request: &Request,
+        deadline: std::time::Instant,
+        step: Duration,
+    ) -> Result<Value, IpcError> {
+        loop {
+            match self.send(request) {
+                Err(IpcError::Io(_) | IpcError::Timeout { sent: false })
+                    if std::time::Instant::now() + step < deadline =>
+                {
+                    std::thread::sleep(step)
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Send one request over the named pipe and return the `Data` field of a
     /// successful reply.
     ///
     /// Pipe reads have no timeout, so the exchange runs on a worker thread.
-    /// After `TIMEOUT` the call fails; the worker ends when the daemon closes
+    /// After the limit the call fails; the worker ends when the daemon closes
     /// the pipe.
     #[cfg(windows)]
     pub fn send(&self, request: &Request) -> Result<Value, IpcError> {
         use std::io::Read;
-        let mut pipe = super::pipe::connect(&self.socket, std::time::Instant::now() + TIMEOUT)?;
+        let mut pipe = super::pipe::connect(&self.socket, std::time::Instant::now() + LOCAL_LIMIT)?;
         let mut payload = request.to_json().to_string();
         payload.push('\n');
         let (done, result) = std::sync::mpsc::channel();
@@ -252,7 +306,7 @@ impl Client {
             let _ = done.send(reply);
         });
         result
-            .recv_timeout(TIMEOUT)
+            .recv_timeout(request.limit())
             .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
     }
 
@@ -264,8 +318,7 @@ impl Client {
     /// Return the process id of the daemon.
     #[cfg(target_os = "linux")]
     pub fn daemon_pid(&self) -> Result<i32, IpcError> {
-        verify_socket_owner(&self.socket, &self.trusted_uids)?;
-        let stream = std::os::unix::net::UnixStream::connect(&self.socket)?;
+        let stream = connect(&self.socket, &self.trusted_uids, LOCAL_LIMIT)?;
         let peer = rustix::net::sockopt::socket_peercred(&stream).map_err(std::io::Error::from)?;
         Ok(peer.pid.as_raw_nonzero().get())
     }
@@ -274,9 +327,10 @@ impl Client {
     /// (upstream after v1.22.1) return entries without it.
     ///
     /// Older daemons crash on this command while an identity has not signed in,
-    /// so they are not asked at all and the result is empty.
-    pub fn list_identities(&self) -> Result<Vec<IdentityInfo>, IpcError> {
-        if !lists_identities_safely(&self.status()?.service_version.version) {
+    /// so they are not asked at all and the result is empty. `status` is a
+    /// status of the same daemon and tells its version.
+    pub fn list_identities(&self, status: &TunnelStatus) -> Result<Vec<IdentityInfo>, IpcError> {
+        if !lists_identities_safely(&status.service_version.version) {
             return Ok(Vec::new());
         }
         let data = self.send(&Request::ListIdentities)?;
@@ -342,22 +396,59 @@ impl Client {
     }
 }
 
-/// Connect to the event socket of the daemon after the same owner checks as
-/// [`Client::send`].
+/// Connect to a socket of the daemon after a check of its owner, and check
+/// the process on the other end.
+#[cfg(unix)]
+fn connect(
+    socket: &Path,
+    trusted_uids: &[u32],
+    limit: Duration,
+) -> Result<std::os::unix::net::UnixStream, IpcError> {
+    verify_socket_owner(socket, trusted_uids)?;
+    let stream = open_socket(socket, limit).map_err(|e| match IpcError::from(e) {
+        IpcError::Timeout { .. } => IpcError::Timeout { sent: false },
+        e => e,
+    })?;
+    verify_peer(&stream, trusted_uids)?;
+    Ok(stream)
+}
+
+/// Open the socket within `limit`. The daemon listens with a queue for one
+/// connection, so without a limit a daemon that hangs blocks every further
+/// caller. Linux applies the send timeout to the connect as well.
+#[cfg(target_os = "linux")]
+fn open_socket(socket: &Path, limit: Duration) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use rustix::net::{self, sockopt, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let fd = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(limit))?;
+    let address = SocketAddrUnix::new(socket)?;
+    rustix::io::retry_on_intr(|| net::connect(&fd, &address))?;
+    Ok(fd.into())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_socket(socket: &Path, _limit: Duration) -> std::io::Result<std::os::unix::net::UnixStream> {
+    std::os::unix::net::UnixStream::connect(socket)
+}
+
+/// Connect to the event socket of the daemon after the same checks as
+/// [`Client::send`]. Reads have no time limit, because the stream can be idle
+/// for a long time.
 #[cfg(unix)]
 pub fn connect_events(socket: &Path) -> Result<impl std::io::Read, IpcError> {
-    let trusted_uids = daemon_uids();
-    verify_socket_owner(socket, &trusted_uids)?;
-    let stream = std::os::unix::net::UnixStream::connect(socket)?;
-    verify_peer(&stream, &trusted_uids)?;
-    Ok(stream)
+    connect(socket, &daemon_uids(), LOCAL_LIMIT)
 }
 
 /// Connect to the event pipe of the daemon after the owner check of
 /// [`Client::send`].
 #[cfg(windows)]
 pub fn connect_events(socket: &Path) -> Result<impl std::io::Read, IpcError> {
-    super::pipe::connect(socket, std::time::Instant::now() + TIMEOUT)
+    super::pipe::connect(socket, std::time::Instant::now() + LOCAL_LIMIT)
 }
 
 /// Return the uids a daemon socket may belong to: root, and the daemon
@@ -491,6 +582,7 @@ fn parse_reply(line: &str) -> Result<Value, IpcError> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::super::fake_daemon::tempdir;
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::thread;
@@ -523,13 +615,76 @@ mod tests {
 
     #[test]
     fn list_identities_is_not_sent_to_a_daemon_that_would_crash() {
-        // The fake daemon serves one request: a second one would fail the call.
-        let (dir, daemon) = fake_daemon(
-            r#"{"Success":true,"Code":0,"Data":{"Identities":[],"ServiceVersion":{"Version":"v1.22.1"}}}"#,
-        );
-        assert!(client(&dir).list_identities().unwrap().is_empty());
-        let sent: Value = serde_json::from_str(&daemon.join().unwrap()).unwrap();
-        assert_eq!(sent["Command"], "Status");
+        let status: TunnelStatus =
+            serde_json::from_value(json!({"ServiceVersion": {"Version": "v1.22.1"}})).unwrap();
+        // There is no daemon, so a request would fail the call.
+        let dir = tempdir::Dir::new();
+        assert!(client(&dir).list_identities(&status).unwrap().is_empty());
+    }
+
+    /// The daemon listens with a backlog of 0. When it hangs, one connection
+    /// waits in its queue and the next one blocks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn connect_to_a_daemon_that_hangs_ends_after_the_limit() {
+        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        let dir = tempdir::Dir::new();
+        let path = dir.path().join("cmd.sock");
+        let listener = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        net::bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        net::listen(&listener, 0).unwrap();
+        let limit = Duration::from_millis(200);
+        let uids = [own_uid(&dir)];
+        let _queued = connect(&path, &uids, limit).unwrap();
+        let start = std::time::Instant::now();
+        let err = connect(&path, &uids, limit).unwrap_err();
+        assert!(matches!(err, IpcError::Timeout { sent: false }), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(err.to_string(), "the tunnel does not answer");
+    }
+
+    #[test]
+    fn missing_reply_is_not_reported_as_an_unreachable_socket() {
+        let dir = tempdir::Dir::new();
+        let _silent = UnixListener::bind(dir.path().join("cmd.sock")).unwrap();
+        let err = client(&dir)
+            .send_within(&Request::Status, Duration::from_millis(100))
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Timeout { sent: true }), "{err}");
+        assert!(!err.to_string().contains("not reachable"), "{err}");
+    }
+
+    #[test]
+    fn commands_that_wait_for_the_network_have_a_longer_limit() {
+        let id = || "/ids/a.json".to_owned();
+        let login = Request::ExternalAuth {
+            identifier: id(),
+            provider: None,
+        };
+        let add = Request::AddIdentity {
+            file_name: "a".into(),
+            jwt: "a.b.c".into(),
+        };
+        let code = Request::SubmitMfa {
+            identifier: id(),
+            code: "123456".into(),
+        };
+        // 15 s for the controller and 20 s for the identity provider.
+        for request in [login, add, code] {
+            assert!(request.limit() > Duration::from_secs(35), "{request:?}");
+        }
+        let switch = Request::IdentityOnOff {
+            identifier: id(),
+            on: true,
+        };
+        assert_eq!(switch.limit(), LOCAL_LIMIT);
+        assert_eq!(Request::Status.limit(), LOCAL_LIMIT);
     }
 
     #[test]
@@ -715,6 +870,32 @@ mod tests {
     }
 
     #[test]
+    fn a_report_waits_for_a_daemon_that_starts() {
+        let dir = tempdir::Dir::new();
+        let path = dir.path().join("cmd.sock");
+        let daemon = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            let listener = UnixListener::bind(path).unwrap();
+            // The refusal must not be answered with a second try.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            stream.write_all(b"{\"Success\":false}\n").unwrap();
+        });
+        let request = Request::StatusChange {
+            woke: true,
+            unlocked: false,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let step = Duration::from_millis(10);
+        let err = client(&dir)
+            .send_when_reachable(&request, deadline, step)
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Daemon(_)), "{err}");
+        daemon.join().unwrap();
+    }
+
+    #[test]
     fn socket_of_other_owner_is_rejected() {
         let (dir, _daemon) = fake_daemon(r#"{"Success":true,"Data":{}}"#);
         let other = own_uid(&dir).wrapping_add(1);
@@ -812,33 +993,5 @@ mod tests {
             parse_reply("not json"),
             Err(IpcError::Protocol(_))
         ));
-    }
-
-    /// Minimal self-cleaning temporary directory for socket tests.
-    mod tempdir {
-        use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicU32, Ordering};
-
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-        pub struct Dir(PathBuf);
-
-        impl Dir {
-            pub fn new() -> Self {
-                let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-                let path = std::env::temp_dir().join(format!("zd-test-{}-{n}", std::process::id()));
-                std::fs::create_dir_all(&path).unwrap();
-                Dir(path)
-            }
-            pub fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
     }
 }

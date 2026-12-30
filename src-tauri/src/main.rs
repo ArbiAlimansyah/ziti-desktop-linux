@@ -1,34 +1,41 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod activity;
-mod atomic_file;
+#[cfg(target_os = "linux")]
+mod autostart;
 mod defaults;
+mod dns_alert;
 mod event_loop;
-mod identities;
-mod login;
 mod login_clock;
-mod login_gate;
 mod mfa;
-mod pause;
 mod pause_control;
 mod power;
+mod prompts;
+mod report;
 mod services;
 mod settings;
 mod theme;
 mod tray;
+mod update;
 mod view;
 
-use ziti_desktop_core::{daemon, dns, ipc};
+use ziti_desktop_core::{
+    atomic_file, daemon, dns, identities, ipc, login, login_flow, login_gate, pause, problem_log,
+};
 
-use event_loop::{EVENT_LOG, NOTICE_PREFS};
+use event_loop::{read_status, CONTACT, EVENT_LINK, EVENT_LOG, NOTICE_PREFS, STATUS_LINK};
 use ipc::client::{Client, Request, DEFAULT_COMMAND_SOCKET};
 use ipc::expiry::EXPIRY_CACHE;
 use ipc::model::{is_authenticated, IdentityInfo, TunnelStatus};
+use login_flow::{fresh_status, WAITS};
+use login_gate::LOGIN_GATE;
 use settings::{Settings, SettingsStore};
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant, SystemTime};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
 use view::StatusView;
@@ -40,11 +47,6 @@ pub async fn blocking<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|e| e.to_string())?
-}
-
-/// Read a fresh daemon status with a new client.
-fn fresh_status(client: &Client) -> Result<TunnelStatus, String> {
-    client.status().map_err(|e| e.to_string())
 }
 
 /// Open a checked URL in the default browser.
@@ -86,18 +88,21 @@ fn exact_login_ends(
 
 /// Read the daemon status and return the view model for the window.
 #[tauri::command]
-async fn tunnel_status() -> Result<StatusView, String> {
-    blocking(|| {
+async fn tunnel_status(app: AppHandle) -> Result<StatusView, String> {
+    blocking(move || {
         let client = Client::new(DEFAULT_COMMAND_SOCKET);
-        let status = fresh_status(&client)?;
+        let status = read_status(&client)?;
+        CONTACT.forget_inactive(&status);
+        pause_control::follow_status(&app, &status);
         // Older daemons reject or lack ListIdentities; the view then shows no login state.
-        let infos = client.list_identities().unwrap_or_default();
+        let infos = client.list_identities(&status).unwrap_or_default();
         let now = login_clock::unix_now();
         let ends = login_clock::LOGIN_CLOCK.observe(&status, now);
         let exact = exact_login_ends(&client, &status, &infos, now);
         Ok(StatusView::build(&status, &infos, &ends, &exact, |id| {
             login_clock::LOGIN_CLOCK.was_signed_in(id)
-        }))
+        })
+        .with_lost_contact(|id| CONTACT.is_lost(id, Instant::now())))
     })
     .await
 }
@@ -106,8 +111,104 @@ async fn tunnel_status() -> Result<StatusView, String> {
 #[tauri::command]
 async fn dns_check() -> Result<dns::check::DnsCheck, String> {
     blocking(|| {
-        let status = fresh_status(&Client::new(DEFAULT_COMMAND_SOCKET))?;
-        Ok(dns::check::run(&status))
+        let check = check_dns()?;
+        DNS_ALERT.follow(check.state);
+        Ok(check)
+    })
+    .await
+}
+
+fn check_dns() -> Result<dns::check::DnsCheck, String> {
+    read_status(&Client::new(DEFAULT_COMMAND_SOCKET)).map(|status| dns::check::run(&status))
+}
+
+static DNS_ALERT: LazyLock<dns_alert::DnsAlert> = LazyLock::new(Default::default);
+
+/// Check the names again and show a desktop notice when they bypass the tunnel
+/// or another program claims them, once per problem.
+#[tauri::command]
+async fn dns_alert(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let check = check_dns()?;
+        if let Some(notice) = DNS_ALERT.notice(check.state, check.contested_by.as_deref()) {
+            event_loop::show(&app, &notice);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfo {
+    version: String,
+    /// The program file was replaced since the app started.
+    update_pending: bool,
+}
+
+#[tauri::command]
+fn app_info(app: AppHandle, program: State<update::ProgramFile>) -> AppInfo {
+    AppInfo {
+        version: app.package_info().version.to_string(),
+        update_pending: program.was_replaced(),
+    }
+}
+
+/// The app has to start again after its end, see `start_again`.
+static RESTART: AtomicBool = AtomicBool::new(false);
+
+/// End the app and start it again. The tunnel is not touched.
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    RESTART.store(true, Ordering::Relaxed);
+    app.exit(0);
+}
+
+/// Start the program file once more. `AppHandle::request_restart` does the same,
+/// but it repeats all arguments, so an app from the login item would come back
+/// without its window.
+fn start_again(app: &AppHandle) {
+    // Frees the name of the single instance, otherwise the new one ends.
+    app.cleanup_before_exit();
+    let env = app.env();
+    let started = tauri::process::current_binary(&env).and_then(|path| {
+        std::process::Command::new(path)
+            .args(update::restart_args(&env.args_os, HIDDEN_ARG))
+            .spawn()
+    });
+    if let Err(e) = started {
+        eprintln!("the app did not start again: {e}");
+    }
+}
+
+/// Return a plain text report for the help desk; it works without the tunnel.
+#[tauri::command]
+async fn support_report(app: AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let info = app_info(app.clone(), app.state());
+        let status = read_status(&Client::new(DEFAULT_COMMAND_SOCKET));
+        let none = HashMap::new();
+        let view = status.as_ref().map(|status| {
+            StatusView::build(status, &[], &none, &none, |_| false)
+                .with_lost_contact(|id| CONTACT.is_lost(id, Instant::now()))
+        });
+        // Without a status the check still tells about the helper.
+        let dns = dns::check::run(&status.as_ref().cloned().unwrap_or_default());
+        Ok(report::text(&report::Facts {
+            time: SystemTime::now(),
+            app_version: &info.version,
+            update_pending: info.update_pending,
+            system: std::fs::read_to_string("/etc/os-release")
+                .ok()
+                .and_then(|text| report::system_name(&text)),
+            status: view.as_ref().map_err(|e| e.as_str()),
+            dns: serde_json::to_value(dns).unwrap_or_default(),
+            problems: [&STATUS_LINK, &EVENT_LINK]
+                .into_iter()
+                .filter_map(problem_log::ProblemLog::last)
+                .collect(),
+            events: &EVENT_LOG.newest_first(),
+        }))
     })
     .await
 }
@@ -126,7 +227,7 @@ async fn external_login(
     let result = start_external_login(app, identifier, provider).await;
     if result.is_err() {
         // No browser page waits for this identity, so others may log in.
-        login_gate::LOGIN_GATE.release(&id);
+        LOGIN_GATE.release(&id);
     }
     result
 }
@@ -137,94 +238,19 @@ async fn start_external_login(
     provider: Option<String>,
 ) -> Result<(), String> {
     let raw = blocking(move || {
-        let client = Client::new(DEFAULT_COMMAND_SOCKET);
-        let infos = client.list_identities().unwrap_or_default();
-        let refreshable = is_authenticated(&infos, &identifier)
-            && matches!(client.login_expiry(&identifier), Ok(Some(_)));
-        login::check_login_request(
-            &fresh_status(&client)?,
+        login_flow::start_external_login(
+            &Client::new(DEFAULT_COMMAND_SOCKET),
+            &LOGIN_GATE,
+            WAITS,
             &identifier,
             provider.as_deref(),
-            refreshable,
-        )?;
-        login_gate::LOGIN_GATE.start(
-            &identifier,
-            Instant::now(),
-            login_gate::OPEN_LOGIN_WINDOW,
-            |other| !is_authenticated(&infos, other),
-        )?;
-        if refreshable {
-            return client
-                .external_auth(&identifier, provider.as_deref())
-                .map_err(|e| e.to_string());
-        }
-        restart_login(&client, &identifier, provider.as_deref())
+        )
     })
     .await?;
     open_url(
         &app,
         &login::with_fresh_login(login::checked_login_url(&raw)?),
     )
-}
-
-/// Longest wait for a restarted identity to offer its login again.
-const RESTART_WAIT: Duration = Duration::from_secs(15);
-
-/// Switch an identity off and on, then start its external login. The tunnel
-/// opens the login at the controller when the identity starts, and the
-/// controller drops that open login after a while. A browser login that ends
-/// after this point fails with `Unauthorized`. The restart opens a new login
-/// at the controller right before the browser opens.
-fn restart_login(
-    client: &Client,
-    identifier: &str,
-    provider: Option<&str>,
-) -> Result<String, String> {
-    restart_identity(client, identifier)?;
-    login::retry_until(
-        Instant::now() + RESTART_WAIT,
-        Duration::from_millis(500),
-        || {
-            let status = fresh_status(client)?;
-            let waiting = status
-                .identities
-                .iter()
-                .any(|i| i.identifier == identifier && i.active && i.needs_ext_auth);
-            if !waiting {
-                return Ok(None);
-            }
-            client
-                .external_auth(identifier, provider)
-                .map(Some)
-                .map_err(|e| e.to_string())
-        },
-    )
-}
-
-/// Longest time to retry switching a restarted identity back on.
-const SWITCH_ON_WAIT: Duration = Duration::from_secs(3);
-
-/// Switch an identity off and back on. The switch lock keeps a pause from
-/// running between the two commands, so the `on` cannot undo a pause. A
-/// refused `on` is retried, because a failed restart must not leave the
-/// identity off.
-fn restart_identity(client: &Client, identifier: &str) -> Result<(), String> {
-    let switch = |on| {
-        client
-            .send(&Request::IdentityOnOff {
-                identifier: identifier.into(),
-                on,
-            })
-            .map_err(|e| e.to_string())
-    };
-    let _switching = pause_control::lock_switching();
-    switch(false)?;
-    login::retry_until(
-        Instant::now() + SWITCH_ON_WAIT,
-        Duration::from_millis(500),
-        || switch(true).map(|_| Some(())),
-    )
-    .map_err(|e| format!("could not switch the identity back on: {e}"))
 }
 
 /// Start the TOTP enrollment of one identity. The reply carries the TOTP
@@ -282,40 +308,17 @@ async fn open_service(
     open_url(&app, &url)
 }
 
-/// Send one identity command on a blocking thread and map every error to text.
-async fn run_identity_command(
-    check: impl FnOnce(&Client) -> Result<Request, String> + Send + 'static,
-) -> Result<(), String> {
-    blocking(move || {
-        let client = Client::new(DEFAULT_COMMAND_SOCKET);
-        let request = check(&client)?;
-        client.send(&request).map(|_| ()).map_err(|e| e.to_string())
-    })
-    .await
-}
-
-/// Switch one identity on or off. The identifier must be in a fresh status.
-#[tauri::command]
-async fn set_identity_enabled(identifier: String, on: bool) -> Result<(), String> {
-    run_identity_command(move |client| {
-        identities::check_known(&fresh_status(client)?, &identifier)?;
-        Ok(Request::IdentityOnOff { identifier, on })
-    })
-    .await
-}
-
 /// Remove one identity from the daemon. The identifier must be in a fresh status.
 #[tauri::command]
 async fn remove_identity(identifier: String) -> Result<(), String> {
-    let removed = identifier.clone();
-    run_identity_command(move |client| {
-        identities::check_known(&fresh_status(client)?, &identifier)?;
-        Ok(Request::RemoveIdentity { identifier })
+    blocking(move || {
+        login_flow::remove_identity(
+            &Client::new(DEFAULT_COMMAND_SOCKET),
+            &LOGIN_GATE,
+            &identifier,
+        )
     })
-    .await?;
-    // Nobody can finish its login any more, so it must not block the next one.
-    login_gate::LOGIN_GATE.release(&removed);
-    Ok(())
+    .await
 }
 
 /// Enroll a new identity from the content of a token file.
@@ -323,17 +326,21 @@ async fn remove_identity(identifier: String) -> Result<(), String> {
 async fn add_identity(name: String, jwt: String) -> Result<(), String> {
     identities::check_file_name(&name)?;
     let jwt = identities::checked_jwt(&jwt)?;
-    run_identity_command(move |_| {
-        Ok(Request::AddIdentity {
-            file_name: name,
-            jwt,
-        })
+    blocking(move || {
+        Client::new(DEFAULT_COMMAND_SOCKET)
+            .send(&Request::AddIdentity {
+                file_name: name,
+                jwt,
+            })
+            .map(drop)
+            .map_err(|e| e.to_string())
     })
     .await
 }
 
 /// Add an identity by controller URL and open the sign-in page of its identity
-/// provider. `enroll` registers a new identity at the controller.
+/// provider. `enroll` registers a new identity at the controller. Returns the
+/// identifier of the identity that signs in.
 #[tauri::command]
 async fn add_identity_url(
     app: AppHandle,
@@ -341,96 +348,31 @@ async fn add_identity_url(
     url: String,
     provider: String,
     enroll: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     identities::check_file_name(&name)?;
     let url = identities::checked_controller_url(&url)?;
     let provider = identities::checked_provider(&provider)?;
-    let raw = blocking(move || {
+    let (identifier, raw) = blocking(move || {
         let client = Client::new(DEFAULT_COMMAND_SOCKET);
         if enroll {
-            enroll_new_identity(&client, &name, &url, provider.as_deref())
+            login_flow::enroll_new_identity(&client, &LOGIN_GATE, &name, &url, provider.as_deref())
         } else {
-            add_known_identity(&client, name, url, provider.as_deref())
+            login_flow::add_known_identity(
+                &client,
+                &LOGIN_GATE,
+                WAITS,
+                name,
+                url,
+                provider.as_deref(),
+            )
         }
     })
     .await?;
     open_url(
         &app,
         &login::with_fresh_login(login::checked_login_url(&raw)?),
-    )
-}
-
-/// Claim the single browser login for `key` during `window`.
-fn claim_login(client: &Client, key: &str, window: Duration) -> Result<(), String> {
-    let infos = client.list_identities().unwrap_or_default();
-    login_gate::LOGIN_GATE.start(key, Instant::now(), window, |other| {
-        !is_authenticated(&infos, other)
-    })
-}
-
-fn enroll_new_identity(
-    client: &Client,
-    name: &str,
-    url: &str,
-    provider: Option<&str>,
-) -> Result<String, String> {
-    // The daemon names the identity file only in its reply.
-    let pending = format!("new:{name}");
-    claim_login(client, &pending, login_gate::OPEN_ENROLLMENT_WINDOW)?;
-    let reply = client.enroll_by_url(name, url, provider);
-    login_gate::LOGIN_GATE.release(&pending);
-    let (identifier, login_url) = reply.map_err(|e| e.to_string())?;
-    claim_login(client, &identifier, login_gate::OPEN_ENROLLMENT_WINDOW)?;
-    Ok(login_url)
-}
-
-fn add_known_identity(
-    client: &Client,
-    name: String,
-    url: String,
-    provider: Option<&str>,
-) -> Result<String, String> {
-    let file = format!("{name}.json");
-    client
-        .send(&Request::AddIdentityByUrl {
-            file_name: name,
-            url,
-            provider: None,
-            enroll: false,
-        })
-        .map_err(|e| e.to_string())?;
-    sign_in_added(client, &file, provider).map_err(|e| {
-        format!("The identity was added, but the sign-in did not start: {e}. Use its login button.")
-    })
-}
-
-/// Wait until the daemon asks the added identity to sign in, then start it.
-/// Without a `provider` the first one that the controller offers is used, like
-/// the login button does.
-fn sign_in_added(client: &Client, file: &str, provider: Option<&str>) -> Result<String, String> {
-    let (identifier, offered) = login::retry_until(
-        Instant::now() + RESTART_WAIT,
-        Duration::from_millis(500),
-        || {
-            Ok(fresh_status(client)?
-                .identities
-                .into_iter()
-                .find(|i| {
-                    std::path::Path::new(&i.identifier).file_name() == Some(file.as_ref())
-                        && i.active
-                        && i.needs_ext_auth
-                })
-                .map(|i| (i.identifier, i.ext_auth_providers.into_iter().next())))
-        },
     )?;
-    let provider = provider.map(str::to_owned).or(offered);
-    claim_login(client, &identifier, login_gate::OPEN_LOGIN_WINDOW)?;
-    client
-        .external_auth(&identifier, provider.as_deref())
-        .map_err(|e| {
-            login_gate::LOGIN_GATE.release(&identifier);
-            e.to_string()
-        })
+    Ok(identifier)
 }
 
 /// Return the prefill of the "Add by URL" form and of the welcome card.
@@ -496,15 +438,37 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
 /// Start argument of the login item; the window stays hidden in the panel.
 const HIDDEN_ARG: &str = "--hidden";
 
+/// The login item of the user and the one of the package.
+#[cfg(target_os = "linux")]
+fn login_item(app: &AppHandle) -> Result<autostart::LoginItem, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    Ok(autostart::LoginItem::new(
+        // The plugin always uses this directory.
+        &home.join(".config/autostart"),
+        Path::new(autostart::SYSTEM_DIR),
+        &app.package_info().name,
+    ))
+}
+
 /// Return true when the app starts at login.
 #[tauri::command]
 fn autostart_state(app: AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    return login_item(&app).map(|item| item.is_on());
+    #[cfg(not(target_os = "linux"))]
     app.autolaunch().is_enabled().map_err(|e| e.to_string())
 }
 
 /// Add or remove the login item of the app.
 #[tauri::command]
 fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if login_item(&app)?
+        .switch_system_item(on)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
     let manager = app.autolaunch();
     if on {
         manager.enable()
@@ -513,6 +477,10 @@ fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
     }
     .map_err(|e| e.to_string())
 }
+
+/// Longest time to report a wake or an unlock to a daemon that does not
+/// answer; later the report has no value.
+const REPORT_WAIT: Duration = Duration::from_secs(30);
 
 fn main() {
     tauri::Builder::default()
@@ -528,8 +496,11 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            let program = tauri::process::current_binary(&app.env()).unwrap_or_default();
+            app.manage(update::ProgramFile::at(program));
+            // The first status corrects this, see `follow_status`.
             let paused = pause_control::pause_store(app.handle())
-                .map(|s| s.is_paused())
+                .map(|s| s.exists())
                 .unwrap_or(false);
             if let Ok(store) = settings_store(app.handle()) {
                 apply_notice_prefs(&store.load());
@@ -544,7 +515,14 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || event_loop::follow_events(handle));
             power::watch(|request| {
-                let _ = Client::new(DEFAULT_COMMAND_SOCKET).send(&request);
+                let sent = Client::new(DEFAULT_COMMAND_SOCKET).send_when_reachable(
+                    &request,
+                    Instant::now() + REPORT_WAIT,
+                    Duration::from_secs(2),
+                );
+                if let Err(e) = sent {
+                    eprintln!("wake or unlock not reported: {e}");
+                }
             });
             let handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -565,6 +543,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             tunnel_status,
             dns_check,
+            dns_alert,
+            app_info,
+            restart_app,
+            support_report,
             external_login,
             mfa_enroll,
             mfa_code,
@@ -572,7 +554,7 @@ fn main() {
             save_settings,
             open_service,
             system_dark,
-            set_identity_enabled,
+            pause_control::set_identity_enabled,
             remove_identity,
             add_identity,
             add_identity_url,
@@ -588,6 +570,11 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build application")
         .run(|_app, _event| {
+            if let tauri::RunEvent::Exit = _event {
+                if RESTART.load(Ordering::Relaxed) {
+                    start_again(_app);
+                }
+            }
             // macOS: a click on the Dock icon shows the hidden window again.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = _event {

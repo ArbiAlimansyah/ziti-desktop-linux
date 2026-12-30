@@ -94,6 +94,9 @@ pub struct Identity {
     /// Seconds until the first service with an MFA posture check needs a new
     /// code; `-1` or missing when no service has an MFA timeout.
     pub mfa_min_timeout_rem: Option<i64>,
+    /// The shortest MFA timeout of the services in seconds, otherwise like
+    /// `mfa_min_timeout_rem`.
+    pub mfa_min_timeout: Option<i64>,
     pub services: Vec<Service>,
 }
 
@@ -151,6 +154,25 @@ pub struct Event {
     pub added_services: Vec<Service>,
     #[serde(default)]
     pub removed_services: Vec<Service>,
+    /// The identity in `identity` events, which have no `Identifier`.
+    #[serde(default)]
+    pub id: Option<EventIdentity>,
+    /// Set on `notification` events.
+    #[serde(default)]
+    pub notification: Vec<NotificationMessage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct EventIdentity {
+    pub identifier: Option<String>,
+}
+
+/// Text of the daemon for the user.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct NotificationMessage {
+    pub message: String,
 }
 
 /// Return true when `ListIdentities` reports `identifier` as authenticated.
@@ -163,7 +185,14 @@ pub fn is_authenticated(infos: &[IdentityInfo], identifier: &str) -> bool {
 }
 
 impl Event {
-    /// Return true when the event reports an expired external login.
+    /// Return the identifier of the identity the event is about.
+    pub fn identity_id(&self) -> Option<&str> {
+        self.identifier
+            .as_deref()
+            .or_else(|| self.id.as_ref()?.identifier.as_deref())
+    }
+
+    /// Return true when the event asks for an external login.
     pub fn needs_ext_login(&self) -> bool {
         self.action.as_deref() == Some("needs_ext_login")
     }
@@ -210,8 +239,21 @@ mod tests {
         )
         .unwrap();
         assert!(event.needs_ext_login());
+        assert_eq!(event.identity_id(), None);
         let other: Event = serde_json::from_str(r#"{"Op":"status","Action":"normal"}"#).unwrap();
         assert!(!other.needs_ext_login());
+    }
+
+    #[test]
+    fn identity_events_name_their_identity_in_id() {
+        // Fields as the daemon 1.22.1 sends them, see `send_identity_event`.
+        let event: Event = serde_json::from_str(
+            r#"{"Op":"identity","Action":"needs_ext_login","Fingerprint":"abc","Id":{
+                "Name":"ops-user","Identifier":"/ids/ops-user.json","FingerPrint":"abc",
+                "Active":true,"Loaded":true,"NeedsExtAuth":true,"ExtAuthProviders":["idp"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(event.identity_id(), Some("/ids/ops-user.json"));
     }
 
     #[test]
