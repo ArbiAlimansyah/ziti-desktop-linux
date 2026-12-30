@@ -34,6 +34,7 @@ const route = useRoute()
     </header>
     <main id="main" tabindex="-1" class="scroll">
       <div class="page">
+        <UpdateNotice />
         <NuxtPage />
       </div>
     </main>

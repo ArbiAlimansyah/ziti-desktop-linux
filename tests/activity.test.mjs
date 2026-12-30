@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { filterByName, filterEntries, formatTime, levelName, levelTone, routerNames } from '../app/activity.mjs'
+import { emptyJournalText, filterByName, filterEntries, formatTime, levelName, levelTone, routerNames } from '../app/activity.mjs'
 
 test('syslog levels map to names and tones', () => {
   assert.equal(levelName(3), 'error')
@@ -43,4 +43,10 @@ test('name filter matches whole names only', () => {
   assert.equal(filterByName(lines, '').length, 3)
   assert.equal(filterByName([{ message: 'a.b c' }], 'a.b').length, 1)
   assert.equal(filterByName([{ message: 'axb c' }], 'a.b').length, 0)
+})
+
+test('an empty service log says if the filter, the level or the log is the cause', () => {
+  assert.match(emptyJournalText(12, '6'), /filter/)
+  assert.match(emptyJournalText(0, '6'), /Everything \(debug\)/)
+  assert.equal(emptyJournalText(0, '7'), 'The service log has no lines yet.')
 })

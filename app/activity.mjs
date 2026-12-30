@@ -45,6 +45,20 @@ export function filterEntries(entries, query) {
   return entries.filter(e => [e.message, e.text, e.identity].some(f => f?.toLowerCase().includes(q)))
 }
 
+/**
+ * Return the text for an empty list of the service log.
+ * @param {number} total number of lines read, before the filters
+ * @param {string} level highest level that was read, `7` for everything
+ * @returns {string} what the user can do
+ */
+export function emptyJournalText(total, level) {
+  if (total)
+    return 'No line matches the filter.'
+  return level === '7'
+    ? 'The service log has no lines yet.'
+    : 'The service log has no lines of this level. Choose "Everything (debug)" to see all lines.'
+}
+
 const ROUTER_PATTERNS = [/\bedge router ([^\s@]+)@/, /\brouter:? ([^\s,]+)/]
 
 /**
