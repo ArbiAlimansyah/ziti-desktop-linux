@@ -9,6 +9,15 @@ use crate::ipc::model::TunnelStatus;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+/// Serializes identity switches of a pause and of a login restart.
+static SWITCHING: Mutex<()> = Mutex::new(());
+
+/// Hold this while sending a group of `IdentityOnOff` commands.
+pub fn lock_switching() -> MutexGuard<'static, ()> {
+    SWITCHING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Return the identifiers of the active identities.
 pub fn active_ids(status: &TunnelStatus) -> Vec<String> {

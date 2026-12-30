@@ -5,7 +5,6 @@ use crate::blocking;
 use crate::ipc::client::{Client, Request, DEFAULT_COMMAND_SOCKET};
 use crate::pause;
 use crate::tray;
-use std::sync::{Mutex, MutexGuard};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
@@ -16,14 +15,6 @@ pub fn pause_store(app: &AppHandle) -> Result<pause::PauseStore, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Serializes identity switches of a pause and of a login restart.
-static SWITCHING: Mutex<()> = Mutex::new(());
-
-/// Hold this while sending a group of `IdentityOnOff` commands.
-pub fn lock_switching() -> MutexGuard<'static, ()> {
-    SWITCHING.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Switch every active identity off and remember them, or switch the
 /// remembered ones back on. The store is written before the first identity
 /// goes off, so a crash in between still allows a reconnect. Every identity
@@ -31,7 +22,7 @@ pub fn lock_switching() -> MutexGuard<'static, ()> {
 /// identities, so the next reconnect retries them. Tray and window always
 /// get the real state, also after an error.
 fn set_paused(app: &AppHandle, paused: bool) -> Result<(), String> {
-    let _switching = lock_switching();
+    let _switching = pause::lock_switching();
     let store = pause_store(app)?;
     let client = Client::new(DEFAULT_COMMAND_SOCKET);
     let status = client.status().map_err(|e| e.to_string())?;

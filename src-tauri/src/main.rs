@@ -1,15 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod activity;
-mod atomic_file;
 mod defaults;
 mod event_loop;
-mod identities;
-mod login;
 mod login_clock;
-mod login_gate;
 mod mfa;
-mod pause;
 mod pause_control;
 mod power;
 mod services;
@@ -18,16 +13,20 @@ mod theme;
 mod tray;
 mod view;
 
-use ziti_desktop_core::{daemon, dns, ipc};
+use ziti_desktop_core::{
+    atomic_file, daemon, dns, identities, ipc, login, login_flow, login_gate, pause,
+};
 
 use event_loop::{EVENT_LOG, NOTICE_PREFS};
 use ipc::client::{Client, Request, DEFAULT_COMMAND_SOCKET};
 use ipc::expiry::EXPIRY_CACHE;
 use ipc::model::{is_authenticated, IdentityInfo, TunnelStatus};
+use login_flow::{fresh_status, WAITS};
+use login_gate::LOGIN_GATE;
 use settings::{Settings, SettingsStore};
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
@@ -40,11 +39,6 @@ pub async fn blocking<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|e| e.to_string())?
-}
-
-/// Read a fresh daemon status with a new client.
-fn fresh_status(client: &Client) -> Result<TunnelStatus, String> {
-    client.status().map_err(|e| e.to_string())
 }
 
 /// Open a checked URL in the default browser.
@@ -126,7 +120,7 @@ async fn external_login(
     let result = start_external_login(app, identifier, provider).await;
     if result.is_err() {
         // No browser page waits for this identity, so others may log in.
-        login_gate::LOGIN_GATE.release(&id);
+        LOGIN_GATE.release(&id);
     }
     result
 }
@@ -137,90 +131,19 @@ async fn start_external_login(
     provider: Option<String>,
 ) -> Result<(), String> {
     let raw = blocking(move || {
-        let client = Client::new(DEFAULT_COMMAND_SOCKET);
-        let status = fresh_status(&client)?;
-        let infos = client.list_identities(&status).unwrap_or_default();
-        let refreshable = is_authenticated(&infos, &identifier)
-            && matches!(client.login_expiry(&identifier), Ok(Some(_)));
-        login::check_login_request(&status, &identifier, provider.as_deref(), refreshable)?;
-        login_gate::LOGIN_GATE.start(
+        login_flow::start_external_login(
+            &Client::new(DEFAULT_COMMAND_SOCKET),
+            &LOGIN_GATE,
+            WAITS,
             &identifier,
-            Instant::now(),
-            login_gate::OPEN_LOGIN_WINDOW,
-            |other| !is_authenticated(&infos, other),
-        )?;
-        if refreshable {
-            return client
-                .external_auth(&identifier, provider.as_deref())
-                .map_err(|e| e.to_string());
-        }
-        restart_login(&client, &identifier, provider.as_deref())
+            provider.as_deref(),
+        )
     })
     .await?;
     open_url(
         &app,
         &login::with_fresh_login(login::checked_login_url(&raw)?),
     )
-}
-
-/// Longest wait for a restarted identity to offer its login again.
-const RESTART_WAIT: Duration = Duration::from_secs(15);
-
-/// Switch an identity off and on, then start its external login. The tunnel
-/// opens the login at the controller when the identity starts, and the
-/// controller drops that open login after a while. A browser login that ends
-/// after this point fails with `Unauthorized`. The restart opens a new login
-/// at the controller right before the browser opens.
-fn restart_login(
-    client: &Client,
-    identifier: &str,
-    provider: Option<&str>,
-) -> Result<String, String> {
-    restart_identity(client, identifier)?;
-    login::retry_until(
-        Instant::now() + RESTART_WAIT,
-        Duration::from_millis(500),
-        || {
-            let status = fresh_status(client)?;
-            let waiting = status
-                .identities
-                .iter()
-                .any(|i| i.identifier == identifier && i.active && i.needs_ext_auth);
-            if !waiting {
-                return Ok(None);
-            }
-            client
-                .external_auth(identifier, provider)
-                .map(Some)
-                .map_err(|e| e.to_string())
-        },
-    )
-}
-
-/// Longest time to retry switching a restarted identity back on.
-const SWITCH_ON_WAIT: Duration = Duration::from_secs(3);
-
-/// Switch an identity off and back on. The switch lock keeps a pause from
-/// running between the two commands, so the `on` cannot undo a pause. A
-/// refused `on` is retried, because a failed restart must not leave the
-/// identity off.
-fn restart_identity(client: &Client, identifier: &str) -> Result<(), String> {
-    let switch = |on| {
-        client
-            .send(&Request::IdentityOnOff {
-                identifier: identifier.into(),
-                on,
-            })
-            .map_err(|e| e.to_string())
-    };
-    let _switching = pause_control::lock_switching();
-    switch(false)?;
-    login::retry_until(
-        Instant::now() + SWITCH_ON_WAIT,
-        Duration::from_millis(500),
-        || switch(true).map(|_| Some(())),
-    )
-    .map_err(|e| format!("could not switch the identity back on: {e}"))
 }
 
 /// Start the TOTP enrollment of one identity. The reply carries the TOTP
@@ -310,7 +233,7 @@ async fn remove_identity(identifier: String) -> Result<(), String> {
     })
     .await?;
     // Nobody can finish its login any more, so it must not block the next one.
-    login_gate::LOGIN_GATE.release(&removed);
+    LOGIN_GATE.release(&removed);
     Ok(())
 }
 
@@ -344,9 +267,16 @@ async fn add_identity_url(
     let raw = blocking(move || {
         let client = Client::new(DEFAULT_COMMAND_SOCKET);
         if enroll {
-            enroll_new_identity(&client, &name, &url, provider.as_deref())
+            login_flow::enroll_new_identity(&client, &LOGIN_GATE, &name, &url, provider.as_deref())
         } else {
-            add_known_identity(&client, name, url, provider.as_deref())
+            login_flow::add_known_identity(
+                &client,
+                &LOGIN_GATE,
+                WAITS,
+                name,
+                url,
+                provider.as_deref(),
+            )
         }
     })
     .await?;
@@ -354,82 +284,6 @@ async fn add_identity_url(
         &app,
         &login::with_fresh_login(login::checked_login_url(&raw)?),
     )
-}
-
-/// Claim the single browser login for `key` during `window`.
-fn claim_login(client: &Client, key: &str, window: Duration) -> Result<(), String> {
-    let infos = fresh_status(client)
-        .ok()
-        .and_then(|status| client.list_identities(&status).ok())
-        .unwrap_or_default();
-    login_gate::LOGIN_GATE.start(key, Instant::now(), window, |other| {
-        !is_authenticated(&infos, other)
-    })
-}
-
-fn enroll_new_identity(
-    client: &Client,
-    name: &str,
-    url: &str,
-    provider: Option<&str>,
-) -> Result<String, String> {
-    // The daemon names the identity file only in its reply.
-    let pending = format!("new:{name}");
-    claim_login(client, &pending, login_gate::OPEN_ENROLLMENT_WINDOW)?;
-    let reply = client.enroll_by_url(name, url, provider);
-    login_gate::LOGIN_GATE.release(&pending);
-    let (identifier, login_url) = reply.map_err(|e| e.to_string())?;
-    claim_login(client, &identifier, login_gate::OPEN_ENROLLMENT_WINDOW)?;
-    Ok(login_url)
-}
-
-fn add_known_identity(
-    client: &Client,
-    name: String,
-    url: String,
-    provider: Option<&str>,
-) -> Result<String, String> {
-    let file = format!("{name}.json");
-    client
-        .send(&Request::AddIdentityByUrl {
-            file_name: name,
-            url,
-            provider: None,
-            enroll: false,
-        })
-        .map_err(|e| e.to_string())?;
-    sign_in_added(client, &file, provider).map_err(|e| {
-        format!("The identity was added, but the sign-in did not start: {e}. Use its login button.")
-    })
-}
-
-/// Wait until the daemon asks the added identity to sign in, then start it.
-/// Without a `provider` the first one that the controller offers is used, like
-/// the login button does.
-fn sign_in_added(client: &Client, file: &str, provider: Option<&str>) -> Result<String, String> {
-    let (identifier, offered) = login::retry_until(
-        Instant::now() + RESTART_WAIT,
-        Duration::from_millis(500),
-        || {
-            Ok(fresh_status(client)?
-                .identities
-                .into_iter()
-                .find(|i| {
-                    std::path::Path::new(&i.identifier).file_name() == Some(file.as_ref())
-                        && i.active
-                        && i.needs_ext_auth
-                })
-                .map(|i| (i.identifier, i.ext_auth_providers.into_iter().next())))
-        },
-    )?;
-    let provider = provider.map(str::to_owned).or(offered);
-    claim_login(client, &identifier, login_gate::OPEN_LOGIN_WINDOW)?;
-    client
-        .external_auth(&identifier, provider.as_deref())
-        .map_err(|e| {
-            login_gate::LOGIN_GATE.release(&identifier);
-            e.to_string()
-        })
 }
 
 /// Return the prefill of the "Add by URL" form and of the welcome card.
