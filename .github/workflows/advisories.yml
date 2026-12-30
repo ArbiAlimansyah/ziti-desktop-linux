@@ -1,0 +1,40 @@
+# Weekly check of the locked dependencies for known vulnerabilities. It is not
+# part of ci, because the release workflow needs ci: an advisory without a fix
+# must not stop an urgent release.
+name: advisories
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Fails on a vulnerable crate, so the maintainer gets a mail. Crates that are
+  # only unmaintained or unsound, such as the GTK 3 bindings, are listed.
+  cargo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/rust
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit
+        working-directory: src-tauri
+
+  # Only reports: nearly all findings are in the build chain of Nuxt, and the
+  # package contains its static output only. Read the list for vue, reka-ui and
+  # @tauri-apps/api.
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - run: |
+          pnpm audit --prod > audit.txt 2>&1 || true
+          cat audit.txt
+          { echo '```'; cat audit.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

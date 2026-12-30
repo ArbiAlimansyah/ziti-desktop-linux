@@ -1,0 +1,54 @@
+# Monthly update requests in groups, so exact pins that belong together move
+# together. Security updates come at once, when Dependabot security updates are
+# switched on in the repository settings.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    schedule:
+      interval: monthly
+    # Same age as minimumReleaseAge in pnpm-workspace.yaml.
+    cooldown:
+      default-days: 3
+    groups:
+      tauri:
+        patterns: ['tauri*']
+      rust:
+        patterns: ['*']
+    ignore:
+      # Newer ones add a second zbus to the program, see Cargo.toml.
+      - dependency-name: notify-rust
+        versions: ['>=4.19']
+      - dependency-name: zbus
+        update-types: ['version-update:semver-major']
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 3
+    groups:
+      # Must have the same minor version as the tauri crates.
+      tauri:
+        patterns: ['@tauri-apps/*']
+      frontend:
+        patterns: ['*']
+
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        patterns: ['*']
+
+  # rust-toolchain.toml
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: monthly
