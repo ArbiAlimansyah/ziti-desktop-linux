@@ -15,12 +15,24 @@ Open an issue for a larger change, so the approach is clear before you write cod
 
   ```sh
   pnpm check
-  (cd src-tauri && cargo fmt --check && cargo test)
+  cd src-tauri
+  cargo fmt --check
+  cargo clippy --locked --all-targets --features linux-helper -- -D warnings
+  cargo test --locked --features linux-helper
   ```
+
+  Without `--features linux-helper`, cargo skips the system service without a message. `rust-toolchain.toml` sets the Rust version; `rustup` installs it.
 
 - Code, comments and commit messages are in English.
 
-CI runs the same checks and a Linux build on every pull request.
+CI runs the same checks on every pull request. It also builds the `.deb` package, installs it on all supported Ubuntu releases and runs the end-to-end tests with two releases of `ziti-edge-tunnel`. Windows and macOS are not built or tested. Their code stays only because it makes it easier to merge changes from the original project.
+
+## Releases
+
+1. Set the version in `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. `node scripts/check-version.mjs` compares them.
+2. Add a line with the changes to `NOTICE.md`.
+3. Merge to `main` and push the tag, for example `v1.2.3`.
+4. The release workflow builds the packages, tests them and creates a draft release. Check the draft and publish it.
 
 ## License
 

@@ -1,0 +1,18 @@
+name: rust
+description: Install the Rust version of rust-toolchain.toml.
+
+runs:
+  using: composite
+  steps:
+    # The install action does not read the file, and cargo would fetch a second
+    # toolchain when the two versions differ.
+    - id: version
+      run: |
+        channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+        test -n "$channel"
+        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      shell: bash
+    - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      with:
+        toolchain: ${{ steps.version.outputs.channel }}
+        components: rustfmt, clippy
