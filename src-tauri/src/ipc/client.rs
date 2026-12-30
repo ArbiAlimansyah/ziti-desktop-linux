@@ -265,6 +265,26 @@ impl Client {
         read_reply(std::io::Read::take(reader, MAX_REPLY_BYTES))
     }
 
+    /// Send one request, and again every `step` until `deadline` while the
+    /// daemon cannot be reached. A command that the daemon got is not repeated.
+    pub fn send_when_reachable(
+        &self,
+        request: &Request,
+        deadline: std::time::Instant,
+        step: Duration,
+    ) -> Result<Value, IpcError> {
+        loop {
+            match self.send(request) {
+                Err(IpcError::Io(_) | IpcError::Timeout { sent: false })
+                    if std::time::Instant::now() + step < deadline =>
+                {
+                    std::thread::sleep(step)
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Send one request over the named pipe and return the `Data` field of a
     /// successful reply.
     ///
@@ -847,6 +867,32 @@ mod tests {
             .status()
             .unwrap_err();
         assert!(matches!(err, IpcError::Io(_)));
+    }
+
+    #[test]
+    fn a_report_waits_for_a_daemon_that_starts() {
+        let dir = tempdir::Dir::new();
+        let path = dir.path().join("cmd.sock");
+        let daemon = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            let listener = UnixListener::bind(path).unwrap();
+            // The refusal must not be answered with a second try.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            stream.write_all(b"{\"Success\":false}\n").unwrap();
+        });
+        let request = Request::StatusChange {
+            woke: true,
+            unlocked: false,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let step = Duration::from_millis(10);
+        let err = client(&dir)
+            .send_when_reachable(&request, deadline, step)
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Daemon(_)), "{err}");
+        daemon.join().unwrap();
     }
 
     #[test]

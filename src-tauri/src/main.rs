@@ -28,7 +28,7 @@ use login_gate::LOGIN_GATE;
 use settings::{Settings, SettingsStore};
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
@@ -374,6 +374,10 @@ fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// Longest time to report a wake or an unlock to a daemon that does not
+/// answer; later the report has no value.
+const REPORT_WAIT: Duration = Duration::from_secs(30);
+
 fn main() {
     tauri::Builder::default()
         // Must come first: a second start only shows the running window.
@@ -405,7 +409,14 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || event_loop::follow_events(handle));
             power::watch(|request| {
-                let _ = Client::new(DEFAULT_COMMAND_SOCKET).send(&request);
+                let sent = Client::new(DEFAULT_COMMAND_SOCKET).send_when_reachable(
+                    &request,
+                    Instant::now() + REPORT_WAIT,
+                    Duration::from_secs(2),
+                );
+                if let Err(e) = sent {
+                    eprintln!("wake or unlock not reported: {e}");
+                }
             });
             let handle = app.handle().clone();
             std::thread::spawn(move || {

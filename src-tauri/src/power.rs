@@ -4,6 +4,24 @@
 //! for a new code.
 
 use crate::ipc::client::Request;
+use std::time::Duration;
+
+/// Wait before a watcher that ended starts again. It doubles up to the longest
+/// one, so a system without logind is not asked all the time.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const FIRST_WAIT: Duration = Duration::from_secs(5);
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const LONGEST_WAIT: Duration = Duration::from_secs(600);
+
+/// Return the wait after a watcher ran for `ran`, with the wait before that run.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn next_wait(before: Duration, ran: Duration) -> Duration {
+    if ran > LONGEST_WAIT {
+        FIRST_WAIT
+    } else {
+        (before * 2).min(LONGEST_WAIT)
+    }
+}
 
 /// A logind signal that matters for MFA posture checks.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // logind exists only on Linux
@@ -93,25 +111,40 @@ mod logind {
     }
 }
 
-/// Start the logind watchers; each forwards wake and unlock to `send`.
+/// Run `watch` again and again: it ends when the bus closes, or at once when
+/// logind does not know the session yet.
+#[cfg(target_os = "linux")]
+fn keep_watching(what: &str, watch: impl Fn() -> zbus::Result<()>) {
+    let mut wait = FIRST_WAIT / 2;
+    loop {
+        let start = std::time::Instant::now();
+        let end = match watch() {
+            Ok(()) => "the system bus closed".into(),
+            Err(e) => e.to_string(),
+        };
+        wait = next_wait(wait, start.elapsed());
+        eprintln!("{what} stopped, next try in {} s: {end}", wait.as_secs());
+        std::thread::sleep(wait);
+    }
+}
+
+/// Start the logind watchers; each forwards wake and unlock to `send`, on a
+/// thread of its own, so a slow daemon does not hold up the next signal.
 pub fn watch(send: impl Fn(Request) + Clone + Send + 'static) {
     #[cfg(target_os = "linux")]
     {
         let forward = move |event| {
             if let Some(request) = status_change(event) {
-                send(request);
+                let send = send.clone();
+                std::thread::spawn(move || send(request));
             }
         };
         let on_sleep = forward.clone();
         std::thread::spawn(move || {
-            if let Err(e) = logind::watch_sleep(on_sleep) {
-                eprintln!("wake detection stopped: {e}");
-            }
+            keep_watching("wake detection", || logind::watch_sleep(&on_sleep));
         });
         std::thread::spawn(move || {
-            if let Err(e) = logind::watch_lock(forward) {
-                eprintln!("unlock detection stopped: {e}");
-            }
+            keep_watching("unlock detection", || logind::watch_lock(&forward));
         });
     }
     #[cfg(not(target_os = "linux"))]
@@ -138,6 +171,19 @@ mod tests {
                 unlocked: true
             })
         );
+    }
+
+    #[test]
+    fn a_failing_watcher_waits_longer_each_time() {
+        let failed = Duration::from_millis(10);
+        let mut wait = next_wait(FIRST_WAIT / 2, failed);
+        assert_eq!(wait, FIRST_WAIT);
+        for _ in 0..20 {
+            wait = next_wait(wait, failed);
+        }
+        assert_eq!(wait, LONGEST_WAIT);
+        // It worked for hours before the bus closed.
+        assert_eq!(next_wait(wait, LONGEST_WAIT * 10), FIRST_WAIT);
     }
 
     #[test]
