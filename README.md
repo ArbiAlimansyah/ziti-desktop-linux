@@ -65,6 +65,8 @@ The app shows the daemon version under Settings. It warns on the start page when
 
 An administrator finds the logs with `journalctl -u ziti-edge-tunnel` and `journalctl -u ziti-desktop-helper`. At the levels debug and trace the log of the tunnel contains tokens, MFA codes and sign-in pages. The app hides such lines, `journalctl` does not. Do not pass them on.
 
+**A service is refused at once (`Connection refused`) while others work:** look for its name in `/etc/hosts`. The tunnel hands out the addresses of the services (`100.64.0.0/10` by default) anew after a restart or a sign-in, so an address written there soon belongs to another service. Remove the line; the helper routes the name. `ziti-desktop-helper --check` does not detect such lines.
+
 ## Verify a download
 
 Each release has a build provenance attestation. It proves that the release workflow of this repository built the package, and it does not match a file that was replaced later. The check needs the [GitHub CLI](https://cli.github.com) 2.49 or newer, signed in to any account:
